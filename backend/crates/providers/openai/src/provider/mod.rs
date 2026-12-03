@@ -46,6 +46,7 @@ use gateway_core::upstream::{UpstreamSendState, UpstreamTransport};
 use gateway_protocol::openai::events::{
     ParsedRateLimits, parse_rate_limit_headers, rate_limits_to_header_pairs,
 };
+use gateway_protocol::openai::{CodexGuardianRole, codex_guardian_role};
 use reqwest::{Client, header::HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -79,7 +80,8 @@ use crate::transport::profile::{
 };
 use crate::transport::protocol::responses::{
     CodexResponsesRequest, PREVIOUS_RESPONSE_NOT_FOUND_CODE, PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE,
-    PreviousResponseScope, ResponseEventSignals, TransportRequirement, transport_requirement,
+    PreviousResponseScope, ResponseEventSignals, TransportRequirement, fast_policy_tier,
+    transport_requirement,
 };
 use crate::transport::request::{
     CodexRequestEncodeError, RequestAccountScope, align_structured_location_fields,
@@ -573,12 +575,6 @@ impl Provider for CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         };
-        let supports_priority = candidate.model_presentation().is_some_and(|model| {
-            model
-                .service_tiers()
-                .iter()
-                .any(|tier| tier.id() == "priority")
-        });
         let adapter = context.upstream_adapter(candidate.provider(), upstream_model)?;
         if adapter.is_none()
             && generate
@@ -650,12 +646,14 @@ impl Provider for CodexProvider {
         let provider_kind = ProviderKind::new(PROVIDER_NAME)
             .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
         let account_id = lease.account_id().clone();
+        let group_fast_mode =
+            context.fast_mode_for_account(lease.account_id(), upstream_model.as_str());
         let fast_mode = match context.account_fast_mode(account_id.as_str()) {
             Some(mode) => mode,
             None => {
                 let mode = self
                     .quota
-                    .resolve_priority(lease.account(), context.fast_mode())
+                    .resolve_priority(lease.account(), group_fast_mode)
                     .await
                     .map_err(|source| {
                         map_selection_error(CredentialSelectionError::Store(
@@ -665,28 +663,57 @@ impl Provider for CodexProvider {
                 context.freeze_account_fast_mode(account_id.as_str(), mode)
             }
         };
-        // 选号后合并账号覆盖，仍在 middleware 之前形成唯一原生正文基线
+        // 账号确定后再判断强制档位，避免借用其他账号的同名模型；attempt 可以继续改写正文
+        let payload = generate.protocol_payload();
         let mut operation = Operation::Generate(generate.clone());
-        if fast_mode != gateway_core::account::FastMode::Default
-            && generate.protocol_payload().protocol() == PROVIDER_NAME
+        let skip_housekeeper = adapter.is_none()
+            && matches!(
+                lease.authentication(),
+                crate::credential::CodexRuntimeAuthentication::OAuth(_)
+            )
+            && codex_guardian_role(payload.body(), payload.context())
+                == Some(CodexGuardianRole::Housekeeper);
+        if payload.protocol() == PROVIDER_NAME
+            && !skip_housekeeper
+            && fast_mode != gateway_core::account::FastMode::Default
         {
-            let mut request =
-                CodexResponsesRequest::from_body(generate.protocol_payload().body().clone());
-            if request.apply_fast_policy(fast_mode, supports_priority) {
-                let body = serde_json::to_vec(request.body()).map_err(|_| {
+            let body_tier = payload.body().get("service_tier").and_then(Value::as_str);
+            // 仅请求头声明加速档位且禁用快速模式时，显式写入 default 以同步上游请求头与正文
+            let header_tier = (fast_mode == gateway_core::account::FastMode::Disabled
+                && body_tier.is_none())
+            .then(|| {
+                crate::transport::request::decode_passthrough_headers(payload.context())
+                    .get_all("openai-service-tier")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .find(|tier| {
+                        ["priority", "fast", "ultrafast"]
+                            .iter()
+                            .any(|name| tier.trim().eq_ignore_ascii_case(name))
+                    })
+                    .map(str::to_owned)
+            })
+            .flatten();
+            if let Some(tier) = fast_policy_tier(
+                fast_mode,
+                body_tier.or(header_tier.as_deref()),
+                |candidate| {
+                    self.catalog
+                        .account_advertises_tier(lease.account(), upstream_model, candidate)
+                },
+            ) {
+                let invalid = || {
                     provider_error(
                         ProviderErrorKind::InvalidRequest,
                         UpstreamSendState::NotSent,
                     )
-                })?;
+                };
+                let mut body = payload.body().clone();
+                body.insert("service_tier".into(), Value::String(tier.into()));
+                let wire = serde_json::to_vec(&body).map_err(|_| invalid())?;
                 operation = operation
-                    .replace_middleware_wire(PROVIDER_NAME, body.into())
-                    .map_err(|_| {
-                        provider_error(
-                            ProviderErrorKind::InvalidRequest,
-                            UpstreamSendState::NotSent,
-                        )
-                    })?;
+                    .replace_middleware_wire(PROVIDER_NAME, wire.into())
+                    .map_err(|_| invalid())?;
             }
         }
         let frozen_requirements = operation.capability_requirements();

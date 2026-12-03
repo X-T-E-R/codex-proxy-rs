@@ -130,4 +130,14 @@ async fn priority_http_global_auto_off_and_nullable_account_overrides() {
     }
     let disabled = quota_policy::request(&fixture, "/api/admin/accounts/priority-policy/update", Some(serde_json::json!({"accountId":"acct_test","expectedRevision":0,"mode":"disabled","autoOffOnQuotaReset":null})), true).await;
     assert_eq!(disabled.1["data"]["effectiveMode"], "disabled");
+    let rejected = quota_policy::request(
+        &fixture,
+        "/api/admin/priority-policy/update",
+        Some(
+            serde_json::json!({"expectedRevision":1,"mode":"ultrafast","autoOffOnQuotaReset":true}),
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
 }

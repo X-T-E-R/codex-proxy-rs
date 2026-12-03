@@ -1289,17 +1289,28 @@ fn decompression_setting_should_validate_and_remain_frozen_across_publication() 
 }
 
 #[test]
-fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
+fn fast_mode_merges_only_enabled_bound_groups_of_the_selected_account() {
     use gateway_core::account::ProviderAccountId;
     use gateway_core::routing::AccountGroupId;
     for (mode, other_mode, expected) in [
         (FastMode::Default, FastMode::Default, FastMode::Default),
+        (FastMode::Default, FastMode::Ultrafast, FastMode::Ultrafast),
         (FastMode::Default, FastMode::Enabled, FastMode::Enabled),
         (FastMode::Default, FastMode::Disabled, FastMode::Disabled),
+        (FastMode::Ultrafast, FastMode::Default, FastMode::Ultrafast),
+        (
+            FastMode::Ultrafast,
+            FastMode::Ultrafast,
+            FastMode::Ultrafast,
+        ),
+        (FastMode::Ultrafast, FastMode::Enabled, FastMode::Enabled),
+        (FastMode::Ultrafast, FastMode::Disabled, FastMode::Disabled),
         (FastMode::Enabled, FastMode::Default, FastMode::Enabled),
+        (FastMode::Enabled, FastMode::Ultrafast, FastMode::Enabled),
         (FastMode::Enabled, FastMode::Enabled, FastMode::Enabled),
         (FastMode::Enabled, FastMode::Disabled, FastMode::Disabled),
         (FastMode::Disabled, FastMode::Default, FastMode::Disabled),
+        (FastMode::Disabled, FastMode::Ultrafast, FastMode::Disabled),
         (FastMode::Disabled, FastMode::Enabled, FastMode::Disabled),
         (FastMode::Disabled, FastMode::Disabled, FastMode::Disabled),
     ] {
@@ -1308,7 +1319,11 @@ fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
                 let group_id = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
                 let open_group_id =
                     AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
+                let unbound_group_id =
+                    AccountGroupId::new("grp_00000000000000000000000000000003").unwrap();
                 let account_id = ProviderAccountId::new("acct_fast_policy").unwrap();
+                let first_account = ProviderAccountId::new("acct_first_group").unwrap();
+                let second_account = ProviderAccountId::new("acct_second_group").unwrap();
                 let facts = SnapshotFacts::new(
                     revision(1),
                     revision(1),
@@ -1336,14 +1351,32 @@ fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
                             true,
                         )
                         .with_fast_mode(other_mode),
+                        SnapshotAccountGroupFacts::new(
+                            unbound_group_id.clone(),
+                            "Unbound".to_owned(),
+                            true,
+                        )
+                        .with_fast_mode(FastMode::Disabled),
                     ],
-                    vec![SnapshotProviderAccountFacts::new(
-                        account_id.clone(),
-                        "alpha",
-                    )],
+                    [&account_id, &first_account, &second_account]
+                        .into_iter()
+                        .map(|id| SnapshotProviderAccountFacts::new(id.clone(), "alpha"))
+                        .collect(),
                     vec![
+                        SnapshotAccountGroupMemberFacts::new(
+                            group_id.clone(),
+                            first_account.clone(),
+                        ),
+                        SnapshotAccountGroupMemberFacts::new(
+                            open_group_id.clone(),
+                            second_account.clone(),
+                        ),
                         SnapshotAccountGroupMemberFacts::new(group_id, account_id.clone()),
                         SnapshotAccountGroupMemberFacts::new(open_group_id, account_id.clone()),
+                        SnapshotAccountGroupMemberFacts::new(
+                            unbound_group_id,
+                            second_account.clone(),
+                        ),
                     ],
                 );
                 let snapshot = block_on(
@@ -1369,10 +1402,31 @@ fn fast_mode_merges_only_bound_groups_without_changing_account_scope() {
                         &Default::default(),
                     )
                     .unwrap();
+                for (account, effective) in [
+                    (
+                        &account_id,
+                        if group_enabled { expected } else { other_mode },
+                    ),
+                    (
+                        &first_account,
+                        if group_enabled {
+                            mode
+                        } else {
+                            FastMode::Default
+                        },
+                    ),
+                    (&second_account, other_mode),
+                ] {
+                    assert_eq!(
+                        plan.account_scope()
+                            .fast_mode_for_account(account, "public-model"),
+                        if bound { effective } else { FastMode::Default },
+                        "account={account}, mode={mode:?}, other={other_mode:?}, enabled={group_enabled}, bound={bound}"
+                    );
+                }
                 assert_eq!(
-                    plan.fast_mode(),
-                    if bound { expected } else { FastMode::Default },
-                    "mode={mode:?}, other={other_mode:?}, enabled={group_enabled}, bound={bound}"
+                    plan.account_scope().allows(&first_account),
+                    !bound || group_enabled
                 );
             }
         }

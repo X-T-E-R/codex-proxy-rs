@@ -1,7 +1,7 @@
 import type { RequestOptions } from '../request'
 import request from '../request'
 
-export type FastMode = 'default' | 'enabled' | 'disabled'
+export type FastMode = 'default' | 'enabled' | 'disabled' | 'ultrafast'
 
 export interface AccountGroupRef {
   id: string

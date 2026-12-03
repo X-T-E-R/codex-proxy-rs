@@ -1379,7 +1379,7 @@ GET 和 POST 均返回 `enabled`、`leadMinutes`、`nextDiscoveryAtDisplay`、`n
 
 全局 `mode` 为 `default`、`enabled` 或 `disabled`，默认 `default` 保留原请求/分组决定；账号 `mode` 为
 `inherit`、`enabled` 或 `disabled`。账号显式配置覆盖全局，但分组 `disabled` 仍禁止快速模式。
-生效后仅对支持 priority 的 OpenAI 推理请求设置 `service_tier=priority`，保留显式 flex 等非默认档位，
+生效后仅对所选账号目录声明 `priority` 的 OpenAI 推理请求强制设置 `service_tier=priority`；禁用仅降级 `priority`、`fast` 或 `ultrafast` 并保留显式 `flex`，
 不用于 Images、独立 Search 或 xAI。HTTP/WS 共用所选账号策略，同一次请求的同账号重试保持冻结值
 
 全局 `autoOffOnQuotaReset` 为布尔值，默认 `false`；账号该字段为 `null` 时继承全局，`true/false`
@@ -1396,18 +1396,20 @@ GET 和 POST 均返回 `enabled`、`leadMinutes`、`nextDiscoveryAtDisplay`、`n
 ## 6. 账号分组
 
 分组是 Provider-neutral 的账号集合；一个组可包含任意 Provider 账号，一个账号也可属于多个组。
-分组详情和列表返回 `fastMode`，取值为 `default`（默认）、`enabled`（开启）、`disabled`（关闭）。
+分组详情和列表返回 `fastMode`，取值为 `default`（默认）、`enabled`（强制快速）、`ultrafast`（强制超快速）、`disabled`（禁用）。
 创建时省略默认为 `default`，更新时省略或 `null` 保留现值。
-策略取自 Client Key 绑定的分组，包括已禁用分组；多分组冲突时关闭优先，其次开启，最后默认。
-未绑定分组的 Key 跟随客户端，不按最终所选账号的分组判断
+每次选定账号后，只合并当前 Key 绑定、已启用且包含该账号的分组策略。
+其他账号的分组和停用分组不参与。同一账号命中多个有效分组时，优先级依次为 `disabled`、`enabled`、`ultrafast`、`default`。未绑定分组的 Key 跟随客户端
 
-- 默认：保留客户端的 `service_tier`
-- 开启：所选上游模型的目录声明 `priority` 时，将缺失、`null` 或显式 `default` 改为 `priority`；目录未声明则保留原值
-- 关闭：将 `priority`（含 `fast` 别名）改为显式 `default`，继续处理请求
+- 默认（`default`）：保留客户端的 `service_tier`
+- 强制快速（`enabled`）：所选账号对本次上游模型的目录声明 `priority` 时改为 `priority`；目录未声明则保留原值
+- 强制超快速（`ultrafast`）：所选账号对本次上游模型的目录声明 `ultrafast` 时改为 `ultrafast`；目录未声明则保留原值，不降级为 `priority`
+- 禁用（`disabled`）：将 `priority`、`fast` 或 `ultrafast` 改为显式 `default`，保留 `flex` 等其他显式档位
 
-策略只作用于 OpenAI Responses 的顶层 `service_tier`，不改变 `flex`、`ultrafast` 等其他显式档位、嵌套字段或其他 Provider。
+策略只作用于 OpenAI Responses 的顶层 `service_tier`，跳过原生 OAuth Guardian Housekeeper 请求，不改变嵌套字段或其他 Provider。
+若下游同时携带 `OpenAI-Service-Tier` 请求头且正文存在最终 `service_tier`，上游头会同步为最终正文值。
 宿主策略在 request 中间件之后应用，形成 attempt 输入基线；attempt 中间件继续改写档位时，以改写后的实际发送值为准。
-HTTP 和每个 WebSocket `response.create` 均使用请求开始时的分组策略，同一请求重试保持该策略；
+HTTP 和每个 WebSocket `response.create` 均冻结请求开始时的分组配置，重试按实际选中的账号和上游模型计算策略。
 HTTP 请求头及新建 WS 的握手提示按当时的最终出站档位构造；复用 WS 时不重发握手头，
 每个 `response.create` 仍独立应用档位策略，请求档位统计与本地费用估算使用各帧的最终出站档位
 
@@ -1800,7 +1802,8 @@ Token，范围 0～1000000、最多四位小数。`"0"` 表示免费，缺少整
 
 `bands` 可用键为 `standard`、`fast`、`ultrafast`、`flex`、`long_standard`、`long_fast`、`long_ultrafast`、`long_flex`、`image`。
 OpenAI 长上下文为输入超过 272000 Token，xAI 为输入达到 200000 Token；仍按 Provider 支持的
-模型与服务档位判断是否能估算。OpenAI 内置 Ultrafast 价目覆盖 `gpt-6-astra` 与 `gpt-6.1-sol`。
+模型与服务档位判断是否能估算。OpenAI 内置 Ultrafast 价目覆盖 `gpt-6-astra`、`gpt-6.1-sol`、
+`gpt-6.2-astra` 和 `gpt-6.2-sol`，均按对应上下文标准价的 6 倍估算。
 xAI 不接受 `flex`、`long_flex`、`ultrafast`、`long_ultrafast`、`image`。图像端点的 `standard`
 用于文本输入，`image` 用于图像 Token；不能用文本输出单价替代图像输出单价。用量无法完整拆分时不估算
 

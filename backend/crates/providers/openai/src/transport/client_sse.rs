@@ -154,7 +154,18 @@ impl CodexBackendClient {
             &mut headers,
             context.installation_id,
         );
+        let pre_privacy_tier = upstream_request.service_tier().map(str::to_owned);
         self.apply_privacy(&mut upstream_body, &mut headers)?;
+        super::headers::reconcile_service_tier_headers(
+            &mut headers,
+            &upstream_body,
+            pre_privacy_tier.as_deref(),
+            false,
+        );
+        let effective_service_tier = upstream_body
+            .get("service_tier")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         if let Some(history) = upstream_request.automatic_delta_recovery.get() {
             history.restore(
                 &mut upstream_body,
@@ -284,6 +295,7 @@ impl CodexBackendClient {
                 ..CodexTransportMetrics::default()
             },
             connection_local_continuation: false,
+            effective_service_tier,
         })
     }
 
@@ -422,7 +434,21 @@ impl CodexBackendClient {
         profile.apply_context_versions(&mut body);
         super::correlation::scope_request(&mut body, &mut headers, context.installation_id);
         let original_headers = self.privacy.as_ref().map(|_| headers.clone());
+        let pre_privacy_tier = body
+            .get("service_tier")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         self.apply_privacy(&mut body, &mut headers)?;
+        super::headers::reconcile_service_tier_headers(
+            &mut headers,
+            &body,
+            pre_privacy_tier.as_deref(),
+            true,
+        );
+        let effective_service_tier = body
+            .get("service_tier")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         if let Some(history) = request.automatic_delta_recovery.get() {
             history.restore(&mut body, request.automatic_delta_scope.as_deref());
         }
@@ -672,6 +698,7 @@ impl CodexBackendClient {
                 request: websocket_create,
                 prepared,
                 automatic_delta,
+                effective_service_tier,
             })),
             metrics,
         })
@@ -709,6 +736,7 @@ impl CodexBackendClient {
                     request: websocket_request,
                     prepared,
                     automatic_delta: _,
+                    effective_service_tier,
                 } = *route;
                 let mut exchange = execute_prepared_response_create_request_stream(
                     &websocket_request,
@@ -763,6 +791,7 @@ impl CodexBackendClient {
                     response_metadata: exchange.response_metadata,
                     transport_metrics: metrics,
                     connection_local_continuation: exchange.connection_local_continuation,
+                    effective_service_tier,
                 })
             }
         }

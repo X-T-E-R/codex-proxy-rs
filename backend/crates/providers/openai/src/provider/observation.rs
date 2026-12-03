@@ -79,7 +79,9 @@ impl OpenAiResponseObservationState {
             websocket_pool_decision: response.websocket_pool_decision,
             request_summary: openai_response_request_summary(request, response.transport),
             stream: request.stream(),
-            requested_service_tier: normalize_service_tier(request.service_tier()),
+            requested_service_tier: normalize_service_tier(
+                response.effective_service_tier.as_deref(),
+            ),
             upstream_service_tier: None,
             upstream_response_model: response.response_metadata.effective_model.clone(),
             rate_limit_headers: selected_observation_headers(&response.rate_limit_headers),

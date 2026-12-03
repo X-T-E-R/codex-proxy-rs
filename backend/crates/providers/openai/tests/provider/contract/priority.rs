@@ -51,21 +51,18 @@ impl PriorityPolicyStore for AccountPolicy {
     }
 }
 
-fn priority_provider(
+async fn priority_provider(
     store: &Arc<MemoryAccountStore>,
     base_url: String,
     policy: &Arc<AccountPolicy>,
-) -> Arc<CodexProvider> {
-    provider_and_quota_with_runtime_ports(
+) -> (Arc<CodexProvider>, MockServer) {
+    provider_with_catalog_tiers_and_policy(
         store,
-        Arc::new(MemorySessionAffinity::default()),
         base_url,
-        Arc::new(TestLeaseCoordinator::default()),
-        0,
-        Arc::new(MemoryCooldownPort::new()),
-        (crate::support::runtime_policy(), Some(policy.clone())),
+        Some(policy.clone()),
+        &[("acct_provider_contract", "gpt-5.4", &["priority"])],
     )
-    .0
+    .await
 }
 
 fn request(use_websocket: bool, tier: Option<&str>) -> ProviderRequest {
@@ -121,10 +118,16 @@ async fn account_override_reaches_http_and_websocket_with_group_cap_and_explicit
                 Some("default"),
             ),
             (
-                AccountPriorityMode::Enabled,
+                AccountPriorityMode::Disabled,
                 FastMode::Default,
                 Some("flex"),
                 Some("flex"),
+            ),
+            (
+                AccountPriorityMode::Enabled,
+                FastMode::Default,
+                Some("flex"),
+                Some("priority"),
             ),
         ] {
             let store = Arc::new(MemoryAccountStore::default());
@@ -163,7 +166,8 @@ async fn account_override_reaches_http_and_websocket_with_group_cap_and_explicit
                     .await;
                 (server.uri(), Some(server), None)
             };
-            let mut stream = priority_provider(&store, base_url, &policy)
+            let (provider, _catalog_server) = priority_provider(&store, base_url, &policy).await;
+            let mut stream = provider
                 .execute(
                     request(websocket, requested),
                     context_with_fast_policy("req_priority_wire", CancellationToken::new(), group),
@@ -203,7 +207,7 @@ async fn same_request_reuses_account_tier_after_auto_off_but_next_request_observ
         mode: Mutex::new(AccountPriorityMode::Enabled),
         calls: AtomicUsize::new(0),
     });
-    let provider = priority_provider(&store, server.uri(), &policy);
+    let (provider, _catalog_server) = priority_provider(&store, server.uri(), &policy).await;
     let frozen = context_with_fast_policy(
         "req_before_auto_off",
         CancellationToken::new(),
@@ -257,6 +261,13 @@ async fn api_key_account_keeps_native_group_tier_without_querying_oauth_priority
             provider_openai::credential::ResponsesTransport::Http,
         )
         .await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "gpt-5.4"}]})),
+        )
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/responses"))
         .respond_with(
@@ -267,16 +278,17 @@ async fn api_key_account_keeps_native_group_tier_without_querying_oauth_priority
         .mount(&server)
         .await;
     let policy = Arc::new(AccountPolicy {
-        mode: Mutex::new(AccountPriorityMode::Disabled),
+        mode: Mutex::new(AccountPriorityMode::Enabled),
         calls: AtomicUsize::new(0),
     });
-    let mut stream = priority_provider(&store, server.uri(), &policy)
+    let (provider, _catalog_server) = priority_provider(&store, server.uri(), &policy).await;
+    let mut stream = provider
         .execute(
-            request(false, None),
+            request(false, Some("priority")),
             context_with_fast_policy(
                 "req_api_key_priority",
                 CancellationToken::new(),
-                FastMode::Enabled,
+                FastMode::Disabled,
             ),
         )
         .await
@@ -285,9 +297,10 @@ async fn api_key_account_keeps_native_group_tier_without_querying_oauth_priority
         event.unwrap();
     }
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(
-        captured_request_body(&requests[0])["service_tier"],
-        "priority"
-    );
+    let post = requests
+        .iter()
+        .find(|req| req.method == wiremock::http::Method::POST)
+        .expect("POST /responses");
+    assert_eq!(captured_request_body(post)["service_tier"], "default");
     assert_eq!(policy.calls.load(Ordering::SeqCst), 0);
 }

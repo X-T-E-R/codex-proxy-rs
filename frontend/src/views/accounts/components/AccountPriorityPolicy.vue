@@ -60,6 +60,7 @@ const autoOffChoice = computed({
 function modeLabel(mode: FastMode) {
   switch (mode) {
     case 'enabled': return t('common.status.enabled')
+    case 'ultrafast': return t('groups.editor.forceUltrafast')
     case 'disabled': return t('common.status.disabled')
     default: return t('common.values.default')
   }

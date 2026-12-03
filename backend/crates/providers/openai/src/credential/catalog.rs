@@ -108,11 +108,33 @@ impl CodexPlanCatalog {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AccountCatalogKey {
+    account_id: ProviderAccountId,
+    revision: CredentialRevision,
+    plan: Option<String>,
+}
+
+impl AccountCatalogKey {
+    fn for_account(account: &ProviderAccount) -> Self {
+        Self {
+            account_id: account.id().clone(),
+            revision: account.revision(),
+            plan: account
+                .plan_type()
+                .map(str::trim)
+                .filter(|plan| !plan.is_empty())
+                .map(str::to_ascii_lowercase),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CodexCredentialCatalogSnapshot {
     observed_at: SystemTime,
     models: Vec<CodexCatalogModel>,
     scope_catalogs: BTreeMap<CodexCatalogScope, CatalogScopeSnapshot>,
+    account_entries: BTreeMap<AccountCatalogKey, Vec<CodexCatalogModel>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -141,6 +163,15 @@ impl CodexCredentialCatalogSnapshot {
             .scope_catalogs
             .get(&scope)
             .map(|catalog| catalog.models.as_slice()))
+    }
+
+    pub(crate) fn account_entries(
+        &self,
+        account: &ProviderAccount,
+    ) -> Option<&[CodexCatalogModel]> {
+        self.account_entries
+            .get(&AccountCatalogKey::for_account(account))
+            .map(Vec::as_slice)
     }
 
     /// 将 Provider 私有目录作用域投影为模型来源账号，供 Core 结合冻结政策过滤
@@ -238,6 +269,45 @@ impl ClientCatalogEntry {
     }
 }
 
+enum AccountTierCatalogState {
+    Pending,
+    Ready {
+        completed_at: Instant,
+        models: Option<Vec<CodexCatalogModel>>,
+    },
+}
+
+struct AccountTierCatalogEntry {
+    key: AccountCatalogKey,
+    created_at: Instant,
+    state: AccountTierCatalogState,
+}
+
+impl AccountTierCatalogEntry {
+    fn is_fresh(&self) -> bool {
+        match &self.state {
+            AccountTierCatalogState::Pending => self.created_at.elapsed() < PLAN_CATALOG_CACHE_TTL,
+            AccountTierCatalogState::Ready {
+                completed_at,
+                models,
+            } => {
+                let ttl = if models.is_none() {
+                    CLIENT_CATALOG_ERROR_TTL
+                } else {
+                    PLAN_CATALOG_CACHE_TTL
+                };
+                completed_at.elapsed() < ttl
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AccountTierCatalogCache {
+    epoch: u64,
+    entries: Vec<AccountTierCatalogEntry>,
+}
+
 struct FetchedAccountModels {
     models: Vec<CodexCatalogModel>,
     etag: Option<String>,
@@ -263,6 +333,7 @@ pub struct CodexCredentialCatalogService {
     plan_catalog_cache: Arc<dyn ProviderCatalogCachePort>,
     cache: Arc<RwLock<CatalogCacheState>>,
     client_catalogs: Arc<Mutex<Vec<ClientCatalogEntry>>>,
+    account_tier_catalogs: Arc<Mutex<AccountTierCatalogCache>>,
     etags: Arc<Mutex<CatalogEtagState>>,
     etag_notification: Arc<Notify>,
 }
@@ -283,6 +354,7 @@ impl CodexCredentialCatalogService {
             plan_catalog_cache,
             cache: Arc::new(RwLock::new(CatalogCacheState::default())),
             client_catalogs: Arc::new(Mutex::new(Vec::new())),
+            account_tier_catalogs: Arc::new(Mutex::new(AccountTierCatalogCache::default())),
             etags: Arc::new(Mutex::new(CatalogEtagState::default())),
             etag_notification: Arc::new(Notify::new()),
         }
@@ -462,6 +534,82 @@ impl CodexCredentialCatalogService {
         result.result.clone()
     }
 
+    /// 同步检查所选账号自身目录是否声明目标档位；冷账号只触发单飞后台补采并立即 fail-closed，不阻塞推理热路径
+    pub(crate) fn account_advertises_tier(
+        &self,
+        account: &ProviderAccount,
+        model: &UpstreamModelId,
+        tier: &str,
+    ) -> bool {
+        if let Some(entries) = self.cached().ok().flatten().and_then(|snapshot| {
+            snapshot
+                .account_entries(account)
+                .map(<[CodexCatalogModel]>::to_vec)
+        }) {
+            return catalog_entries_advertise_tier(&entries, model, tier);
+        }
+        let key = AccountCatalogKey::for_account(account);
+        let spawn_epoch =
+            {
+                let Ok(mut cache) = self.account_tier_catalogs.lock() else {
+                    return false;
+                };
+                cache.entries.retain(AccountTierCatalogEntry::is_fresh);
+                if let Some(entry) = cache.entries.iter().find(|entry| entry.key == key) {
+                    return match &entry.state {
+                        AccountTierCatalogState::Pending => false,
+                        AccountTierCatalogState::Ready { models, .. } => {
+                            models.as_deref().is_some_and(|entries| {
+                                catalog_entries_advertise_tier(entries, model, tier)
+                            })
+                        }
+                    };
+                }
+                if cache.entries.len() >= MAX_CLIENT_CATALOGS {
+                    let Some(index) = cache.entries.iter().position(|entry| {
+                        matches!(entry.state, AccountTierCatalogState::Ready { .. })
+                    }) else {
+                        return false;
+                    };
+                    cache.entries.remove(index);
+                }
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return false;
+                };
+                cache.entries.push(AccountTierCatalogEntry {
+                    key: key.clone(),
+                    created_at: Instant::now(),
+                    state: AccountTierCatalogState::Pending,
+                });
+                (handle, cache.epoch)
+            };
+        let (handle, expected_epoch) = spawn_epoch;
+        let service = self.clone();
+        let account = account.clone();
+        handle.spawn(async move {
+            let client = CodexBackendClient::new(
+                service.http.clone(),
+                service.base_url.clone(),
+                service.profile.clone(),
+            );
+            let models = service
+                .fetch_account_models(&client, &account, None)
+                .await
+                .ok()
+                .map(|fetched| fetched.models);
+            if let Ok(mut cache) = service.account_tier_catalogs.lock()
+                && cache.epoch == expected_epoch
+                && let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key)
+            {
+                entry.state = AccountTierCatalogState::Ready {
+                    completed_at: Instant::now(),
+                    models,
+                };
+            }
+        });
+        false
+    }
+
     #[must_use]
     pub fn catalog_generation(&self) -> ProviderCatalogGeneration {
         let cache = self
@@ -552,7 +700,7 @@ impl CodexCredentialCatalogService {
             self.base_url.clone(),
             self.profile.clone(),
         );
-        let fetched = self.fetch_scope_models(&client, candidates).await?;
+        let (_, fetched) = self.fetch_scope_models(&client, candidates).await?;
         let catalog = CodexPlanCatalog::new(scope, Utc::now(), model_ids(&fetched.models));
         self.replace_plan_catalog(&catalog).await?;
         Ok(catalog)
@@ -610,6 +758,7 @@ impl CodexCredentialCatalogService {
         let mut union = BTreeMap::<String, CodexCatalogModel>::new();
         let mut union_order = Vec::new();
         let mut scope_catalogs = BTreeMap::new();
+        let mut account_entries = BTreeMap::new();
         let mut etags = Vec::new();
         let mut last_error = None;
         for (scope, candidates) in groups {
@@ -617,7 +766,7 @@ impl CodexCredentialCatalogService {
                 .iter()
                 .map(|account| account.id().clone())
                 .collect();
-            let fetched = match self.fetch_scope_models(&client, candidates).await {
+            let (fetched_key, fetched) = match self.fetch_scope_models(&client, candidates).await {
                 Ok(fetched) => fetched,
                 Err(error) => {
                     last_error = Some(error);
@@ -648,6 +797,7 @@ impl CodexCredentialCatalogService {
                     }
                 }
             }
+            account_entries.insert(fetched_key, fetched.models);
             scope_catalogs.insert(
                 scope,
                 CatalogScopeSnapshot {
@@ -670,6 +820,7 @@ impl CodexCredentialCatalogService {
                 .filter_map(|id| union.remove(&id))
                 .collect(),
             scope_catalogs,
+            account_entries,
         };
         Ok(FetchedCatalog { snapshot, etags })
     }
@@ -678,11 +829,11 @@ impl CodexCredentialCatalogService {
         &self,
         client: &CodexBackendClient,
         candidates: Vec<ProviderAccount>,
-    ) -> Result<FetchedAccountModels, CodexCredentialCatalogError> {
+    ) -> Result<(AccountCatalogKey, FetchedAccountModels), CodexCredentialCatalogError> {
         let mut last_error = None;
         for account in candidates.into_iter().take(MAX_CATALOG_FETCH_ATTEMPTS) {
             match self.fetch_account_models(client, &account, None).await {
-                Ok(fetched) => return Ok(fetched),
+                Ok(fetched) => return Ok((AccountCatalogKey::for_account(&account), fetched)),
                 Err(error) => last_error = Some(error),
             }
         }
@@ -789,6 +940,12 @@ impl CodexCredentialCatalogService {
             .lock()
             .map_err(|_| CodexCredentialCatalogError::Cache)?
             .clear();
+        let mut tier_cache = self
+            .account_tier_catalogs
+            .lock()
+            .map_err(|_| CodexCredentialCatalogError::Cache)?;
+        tier_cache.epoch = tier_cache.epoch.saturating_add(1);
+        tier_cache.entries.clear();
         Ok(())
     }
 
@@ -945,6 +1102,23 @@ impl CodexCredentialCatalogService {
         self.record_applied_catalog_etags(fetched.etags)?;
         Ok(snapshot)
     }
+}
+
+fn catalog_entries_advertise_tier(
+    entries: &[CodexCatalogModel],
+    model: &UpstreamModelId,
+    tier: &str,
+) -> bool {
+    entries
+        .iter()
+        .find(|entry| entry.request_model() == model)
+        .is_some_and(|entry| {
+            entry
+                .metadata()
+                .service_tiers()
+                .iter()
+                .any(|item| item.id() == tier)
+        })
 }
 
 fn model_ids(models: &[CodexCatalogModel]) -> Vec<String> {

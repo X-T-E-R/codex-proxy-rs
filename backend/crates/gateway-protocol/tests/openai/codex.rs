@@ -206,3 +206,68 @@ fn account_identity_does_not_infer_a_session_from_turn_or_cache_keys() {
         assert_eq!(codex_account_session_id(&object(body), &Map::new()), None);
     }
 }
+
+#[test]
+fn codex_guardian_identity_distinguishes_housekeeper_reviewer_classifier_and_conflicts() {
+    use gateway_protocol::openai::{
+        CodexGuardianRole, WEBSOCKET_FRAME_CONTEXT_KEY, capture_codex_guardian_identity,
+        codex_guardian_role,
+    };
+    let hk_body = object(json!({
+        "client_metadata": {
+            "x-openai-subagent": "guardian",
+            "x-codex-turn-metadata": "{\"turn_trigger\":\"guardian_housekeeper\"}"
+        }
+    }));
+    let mut hk_ctx = Map::new();
+    capture_codex_guardian_identity(&hk_body, &mut hk_ctx, None, false);
+    assert_eq!(
+        codex_guardian_role(&hk_body, &hk_ctx),
+        Some(CodexGuardianRole::Housekeeper)
+    );
+
+    // 冲突的 guardian header 必须拒绝识别，避免把其他请求误判为 Housekeeper
+    let mut conflict_ctx = Map::new();
+    capture_codex_guardian_identity(&hk_body, &mut conflict_ctx, Some("reviewer"), false);
+    assert_eq!(codex_guardian_role(&hk_body, &conflict_ctx), None);
+
+    // Reviewer 与 Classifier 分别归类，不得与 Housekeeper 混淆
+    let rev_body = object(json!({
+        "client_metadata": {
+            "x-openai-subagent": "guardian",
+            "x-codex-turn-metadata": "{\"thread_source\":\"guardian_review\",\"turn_trigger\":\"guardian_review\"}"
+        }
+    }));
+    let mut rev_ctx = Map::new();
+    capture_codex_guardian_identity(&rev_body, &mut rev_ctx, Some("reviewer"), false);
+    assert_eq!(
+        codex_guardian_role(&rev_body, &rev_ctx),
+        Some(CodexGuardianRole::Reviewer)
+    );
+
+    let cls_body = object(json!({
+        "client_metadata": {
+            "x-openai-subagent": "guardian",
+            "x-codex-turn-metadata": "{\"thread_source\":\"guardian_classifier\",\"turn_trigger\":\"guardian_classifier\"}"
+        }
+    }));
+    let mut cls_ctx = Map::new();
+    capture_codex_guardian_identity(&cls_body, &mut cls_ctx, Some("classifier"), false);
+    assert_eq!(
+        codex_guardian_role(&cls_body, &cls_ctx),
+        Some(CodexGuardianRole::Classifier)
+    );
+
+    // WS 帧只看本帧正文，不继承连接头里的 subagent/turn_metadata
+    let plain_ws_body = object(json!({"model": "gpt-6.2-sol", "input": "hi"}));
+    let mut ws_ctx = Map::from_iter([
+        (WEBSOCKET_FRAME_CONTEXT_KEY.to_owned(), json!(true)),
+        ("subagent".to_owned(), json!("guardian")),
+        (
+            "turn_metadata".to_owned(),
+            json!("{\"turn_trigger\":\"guardian_housekeeper\"}"),
+        ),
+    ]);
+    capture_codex_guardian_identity(&plain_ws_body, &mut ws_ctx, None, false);
+    assert_eq!(codex_guardian_role(&plain_ws_body, &ws_ctx), None);
+}

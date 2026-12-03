@@ -292,7 +292,6 @@ pub struct RequestAttemptContext {
     response_control: Option<response_control::ResponseControl>,
     pricing: Arc<crate::metering::PricingOverrides>,
     request_profile: Option<crate::account::OpaqueProviderData>,
-    fast_mode: FastMode,
     account_fast_modes: Arc<std::sync::Mutex<std::collections::BTreeMap<String, FastMode>>>,
     request_location: Option<crate::account::RequestLocation>,
     privacy: Option<Arc<dyn crate::settings::privacy::CompiledPrivacyPolicy>>,
@@ -376,12 +375,6 @@ impl RequestAttemptContext {
     }
 
     #[must_use]
-    pub const fn with_fast_mode(mut self, fast_mode: FastMode) -> Self {
-        self.fast_mode = fast_mode;
-        self
-    }
-
-    #[must_use]
     pub fn with_privacy(
         mut self,
         privacy: Option<Arc<dyn crate::settings::privacy::CompiledPrivacyPolicy>>,
@@ -410,7 +403,6 @@ impl RequestAttemptContext {
             client_api_key_ref,
             request_profile: None,
             pricing: Arc::default(),
-            fast_mode: FastMode::Default,
             account_fast_modes: Arc::default(),
             request_location: None,
             privacy: None,
@@ -631,8 +623,14 @@ impl AttemptContext {
     }
 
     #[must_use]
-    pub const fn fast_mode(&self) -> FastMode {
-        self.request.fast_mode
+    pub fn fast_mode_for_account(
+        &self,
+        account: &ProviderAccountId,
+        upstream_model: &str,
+    ) -> FastMode {
+        self.account_scope().map_or(FastMode::Default, |scope| {
+            scope.fast_mode_for_account(account, upstream_model)
+        })
     }
 
     #[must_use]

@@ -165,6 +165,8 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<HeaderMap> {
         let mut headers = self.response_headers(profile, request, context)?;
+        // WS 复用连接上每帧独立声明 service_tier，不在握手阶段透传过期的档位头
+        headers.remove("openai-service-tier");
         headers.insert(
             HeaderName::from_static("openai-beta"),
             HeaderValue::from_static("responses_websockets=2026-02-06"),
@@ -220,6 +222,12 @@ impl CodexBackendClient {
         };
         insert_optional_protocol_header(&mut headers, "x-codex-routing-hint", Some(&routing_hint));
         append_passthrough_headers(&mut headers, &request.passthrough_headers);
+        if headers.contains_key("openai-service-tier")
+            && let Some(body_tier) = request.service_tier()
+        {
+            headers.remove("openai-service-tier");
+            insert_optional_protocol_header(&mut headers, "openai-service-tier", Some(body_tier));
+        }
         self.append_middleware_headers(&mut headers)?;
         Ok(headers)
     }
@@ -238,6 +246,35 @@ impl CodexBackendClient {
             headers.append(name, HeaderValue::from_bytes(header.value())?);
         }
         Ok(())
+    }
+}
+
+/// 在最终出站边界对账 `x-codex-routing-hint` 与 `openai-service-tier`，避免隐私改写或 attempt 中间件留下与正文冲突的档位头
+pub(super) fn reconcile_service_tier_headers(
+    headers: &mut HeaderMap,
+    body: &serde_json::Value,
+    pre_privacy_tier: Option<&str>,
+    is_websocket: bool,
+) {
+    let final_tier = body.get("service_tier").and_then(serde_json::Value::as_str);
+    if final_tier != pre_privacy_tier
+        && let Some(model) = body.get("model").and_then(serde_json::Value::as_str)
+    {
+        let routing_hint = match final_tier {
+            Some(tier) => format!("model={model};tier={tier}"),
+            None => format!("model={model}"),
+        };
+        insert_optional_protocol_header(headers, "x-codex-routing-hint", Some(&routing_hint));
+    }
+    if is_websocket {
+        headers.remove("openai-service-tier");
+    } else if headers.contains_key("openai-service-tier") {
+        if let Some(tier) = final_tier {
+            headers.remove("openai-service-tier");
+            insert_optional_protocol_header(headers, "openai-service-tier", Some(tier));
+        } else if pre_privacy_tier.is_some() {
+            headers.remove("openai-service-tier");
+        }
     }
 }
 

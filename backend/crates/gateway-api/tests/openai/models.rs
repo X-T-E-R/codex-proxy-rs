@@ -209,7 +209,7 @@ async fn request_settings_reach_query_terminal_without_mutating_authenticated_ba
                 runtime["model_mappings"] = serde_json::json!({"model-a":"plugin-model"});
                 runtime["concurrency_wait_timeout_seconds"] = serde_json::json!(30);
                 settings.runtime = serde_json::from_value(runtime).unwrap();
-                settings.fast_mode = FastMode::Disabled;
+                settings.fast_mode = Some(FastMode::Disabled);
             }),
             ..Default::default()
         }));
@@ -230,8 +230,12 @@ async fn request_settings_reach_query_terminal_without_mutating_authenticated_ba
             "model-a"
         );
         assert_ne!(
-            execution.client.policy().account_scope().fast_mode(),
-            FastMode::Disabled
+            execution
+                .client
+                .policy()
+                .account_scope()
+                .fast_mode_override(),
+            Some(FastMode::Disabled)
         );
     }
 }

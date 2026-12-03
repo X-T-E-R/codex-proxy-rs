@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
 const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
 const PROACTIVE_MULTI_AGENT_MODE_PREFIX: &str = "Proactive multi-agent delegation is active.";
+/// 入站请求来自 WebSocket 单帧时在协议上下文中的标记键
+pub const WEBSOCKET_FRAME_CONTEXT_KEY: &str = "websocket_frame";
 
 /// 各 Codex 端点共用的显式根会话身份
 /// 连接边界的 session_id 优先，

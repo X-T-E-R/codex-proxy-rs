@@ -56,12 +56,13 @@ const description = computed(() => props.group
         <ZFormItem :label="t('groups.editor.fastMode')" class="min-w-0">
           <ZSegmented
             v-model="form.fastMode"
-            class="w-64 max-w-full"
+            class="max-w-full"
             :aria-label="t('groups.editor.fastMode')"
             :options="[
               { label: t('common.values.default'), value: 'default' },
-              { label: t('common.status.enabled'), value: 'enabled' },
               { label: t('common.status.disabled'), value: 'disabled' },
+              { label: t('groups.editor.forceFast'), value: 'enabled' },
+              { label: t('groups.editor.forceUltrafast'), value: 'ultrafast' },
             ]"
             :disabled="saving"
           />

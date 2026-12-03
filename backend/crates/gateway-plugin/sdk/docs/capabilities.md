@@ -390,7 +390,8 @@ OpenAI 与 xAI 的上游 headers 先由账号和画像生成，插件同名字�
 实际账号租约、凭据版本与计费归属仍记录真实选中事实，不随插件修改 header 名称而伪造
 
 middleware v5 的 request 阶段 `request.head.settings` 是本次调用的有效设置对象，包含 `runtime`、`fast_mode`、`client_limits` 和 `timeout_ms`。
-`fast_mode` 使用 `default`、`enabled`、`disabled` 三态，具体档位语义见[账号分组](../../../../../docs/api.md#6-账号分组)。
+`fast_mode` 为 `null` 时按选中账号的有效分组解析；显式 `default` 表示跟随客户端，`enabled`、`ultrafast`、`disabled` 覆盖分组策略，具体档位语义见[账号分组](../../../../../docs/api.md#6-账号分组)。
+保留该字段不建立新覆盖，改写为 `null` 恢复按分组解析；其他改写形成当前 Key 的显式覆盖，优先于分组策略。attempt 中间件仍可直接改写正文档位
 `runtime` 使用宿主快照的设置字段，画像已合并 Client Key 设置；可以修改映射、画像、调度、位置及计价等执行参数。
 SDK 仅在对象改变时提交完整替换，`false`、`0`、空映射和合同允许的 `null` 不表示跳过；不做隐式深合并。
 多个插件按入站顺序读取前层改写后的值，终端在执行前从同一配置代次重算，改写不发布全局配置。

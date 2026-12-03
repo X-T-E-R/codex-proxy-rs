@@ -643,6 +643,8 @@ pub struct CodexBackendStreamingResponse {
     pub transport_metrics: CodexTransportMetrics,
     /// terminal completed 后是否由池中 WebSocket 保留 connection-local continuation
     pub connection_local_continuation: bool,
+    /// 最终出站正文使用的 `service_tier`（含策略与隐私改写）
+    pub effective_service_tier: Option<String>,
 }
 
 /// Codex 上游非流式 JSON 响应
@@ -841,6 +843,7 @@ pub(super) struct PreparedWebSocketRoute {
     pub(super) request: CodexWebSocketRequest,
     pub(super) prepared: PreparedWebSocket,
     pub(super) automatic_delta: bool,
+    pub(super) effective_service_tier: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

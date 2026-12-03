@@ -1297,6 +1297,108 @@ fn provider_and_quota_with_runtime_ports(
     (Arc::new(provider), quota, websocket_pool)
 }
 
+pub(super) async fn provider_with_catalog_tiers_and_policy(
+    store: &Arc<MemoryAccountStore>,
+    base_url: String,
+    priority_policy: Option<
+        Arc<dyn gateway_core::provider_ports::priority_policy::PriorityPolicyStore>,
+    >,
+    account_tiers: &[(&str, &str, &[&str])],
+) -> (Arc<CodexProvider>, MockServer) {
+    let catalog_server = MockServer::start().await;
+    for &(account_id, model, tiers) in account_tiers {
+        let service_tiers = tiers
+            .iter()
+            .map(|tier| json!({"id": tier, "name": tier, "description": tier}))
+            .collect::<Vec<_>>();
+        Mock::given(method("GET"))
+            .and(path("/codex/models"))
+            .and(wiremock::matchers::header(
+                "chatgpt-account-id",
+                format!("chatgpt-{account_id}"),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": [{
+                    "slug": model,
+                    "display_name": model,
+                    "supported_in_api": true,
+                    "service_tiers": service_tiers,
+                }]
+            })))
+            .mount(&catalog_server)
+            .await;
+    }
+    let profile = wire_profile();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let websocket_pool = Arc::new(CodexWebSocketPool::default());
+    let catalog = Arc::new(CodexCredentialCatalogService::new(
+        store.repository(),
+        profile.clone(),
+        http.clone(),
+        catalog_server.uri(),
+        catalog_cache(),
+    ));
+    catalog.refresh_catalogs().await.expect("refresh catalog");
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let quota = Arc::new(
+        CodexCredentialQuotaService::new(
+            store.repository(),
+            profile.clone(),
+            http.clone(),
+            base_url.clone(),
+            Arc::new(MemoryCooldownPort::new()),
+            Arc::clone(&leases) as Arc<dyn ProviderLeasePort>,
+            crate::support::runtime_policy(),
+        )
+        .with_priority_policy(priority_policy),
+    );
+    let account_feedback = Arc::new(AccountFeedbackStats::default());
+    let selector = Arc::new(CodexCredentialSelector::new(
+        ProviderKind::new("openai").expect("provider"),
+        store.repository(),
+        leases,
+        Arc::new(MemorySessionAffinity::default()),
+        Arc::clone(&quota),
+        Arc::clone(&account_feedback),
+        CodexCookiePolicy::official().expect("cookie policy"),
+    ));
+    (
+        Arc::new(
+            CodexProvider::new(
+                selector,
+                catalog,
+                quota,
+                account_feedback,
+                http,
+                profile,
+                base_url,
+                websocket_pool,
+                u32::try_from(DEFAULT_STREAM_MAX_RETRIES).expect("default retry budget fits u32"),
+            )
+            .expect("official OpenAI provider"),
+        ),
+        catalog_server,
+    )
+}
+
+async fn create_account_with_plan(store: &Arc<MemoryAccountStore>, id: &str, plan: &str) {
+    let mut verified = profile(&format!("chatgpt-{id}"));
+    verified.plan_type = Some(plan.to_owned());
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: id.to_owned(),
+            name: id.to_owned(),
+            secret: secret(&format!("at-{id}")),
+            verified_account: verified,
+            next_refresh_at: Some(Utc::now() + chrono::Duration::minutes(30)),
+            enabled: true,
+        })
+        .await;
+}
+
 pub(super) async fn create_account(store: &Arc<MemoryAccountStore>, id: &str) {
     create_account_with_enabled(store, id, true).await;
 }
@@ -1639,7 +1741,6 @@ pub(super) fn context_with_middleware(
             ModelRequestId::new(request_id).expect("request id"),
             ClientApiKeyId::new("key_openai_contract").expect("client key id"),
         )
-        .with_fast_mode(fast_mode)
         .with_middleware(
             Some(plan),
             Arc::from([]),
@@ -1650,8 +1751,12 @@ pub(super) fn context_with_middleware(
         NonZeroU32::MIN,
         SystemTime::now() + Duration::from_secs(30),
         account_policy(),
-        AccountAttemptContext::new(BTreeSet::new(), None, None)
-            .with_account_scope(contract_account_scope()),
+        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(Arc::new(
+            contract_account_scope()
+                .as_ref()
+                .clone()
+                .with_fast_mode_override(Some(fast_mode)),
+        )),
         None,
         CancellationToken::new(),
     )
@@ -1680,14 +1785,18 @@ fn context_with_pricing(
             ModelRequestId::new(request_id).expect("request id"),
             ClientApiKeyId::new("key_openai_contract").expect("client key id"),
         )
-        .with_fast_mode(fast_mode)
         .with_pricing(Arc::new(pricing))
         .with_request_location(Some(global_request_location())),
         NonZeroU32::new(1).expect("attempt"),
         SystemTime::now() + Duration::from_secs(30),
         account_policy(),
         AccountAttemptContext::new(BTreeSet::<ProviderAccountId>::new(), None, None)
-            .with_account_scope(contract_account_scope()),
+            .with_account_scope(Arc::new(
+                contract_account_scope()
+                    .as_ref()
+                    .clone()
+                    .with_fast_mode_override(Some(fast_mode)),
+            )),
         None,
         cancellation,
     )
@@ -7806,10 +7915,10 @@ async fn completed_response_persists_session_affinity_before_stream_consumer_sto
 #[tokio::test]
 async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_transports() {
     for use_websocket in [false, true] {
-        for (fast_mode, supports_priority, requested, reported, expected_tier, expected_cost) in [
+        for (fast_mode, advertised_tier, requested, reported, expected_tier, expected_cost) in [
             (
                 FastMode::Default,
-                false,
+                None,
                 Some(json!("priority")),
                 Some("default"),
                 Some("priority"),
@@ -7817,7 +7926,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Default,
-                false,
+                None,
                 Some(json!("priority")),
                 None,
                 Some("priority"),
@@ -7825,7 +7934,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Default,
-                false,
+                None,
                 Some(json!("default")),
                 Some("priority"),
                 Some("default"),
@@ -7833,7 +7942,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Default,
-                false,
+                None,
                 None,
                 Some("priority"),
                 None,
@@ -7841,7 +7950,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Disabled,
-                false,
+                None,
                 Some(json!("priority")),
                 Some("priority"),
                 Some("default"),
@@ -7849,7 +7958,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Disabled,
-                false,
+                None,
                 Some(json!("fast")),
                 None,
                 Some("default"),
@@ -7857,16 +7966,16 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Disabled,
-                false,
+                None,
                 Some(json!("default")),
                 None,
                 Some("default"),
                 Some(3_437_500),
             ),
-            (FastMode::Disabled, false, None, None, None, Some(3_437_500)),
+            (FastMode::Disabled, None, None, None, None, Some(3_437_500)),
             (
                 FastMode::Disabled,
-                false,
+                None,
                 Some(json!("flex")),
                 None,
                 Some("flex"),
@@ -7874,15 +7983,15 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Disabled,
-                false,
+                None,
                 Some(json!("ultrafast")),
                 None,
-                Some("ultrafast"),
-                None,
+                Some("default"),
+                Some(3_437_500),
             ),
             (
                 FastMode::Enabled,
-                true,
+                Some("priority"),
                 None,
                 Some("default"),
                 Some("priority"),
@@ -7890,7 +7999,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Enabled,
-                true,
+                Some("priority"),
                 Some(Value::Null),
                 Some("default"),
                 Some("priority"),
@@ -7898,7 +8007,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Enabled,
-                true,
+                Some("priority"),
                 Some(json!("default")),
                 Some("default"),
                 Some("priority"),
@@ -7906,7 +8015,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Enabled,
-                true,
+                Some("priority"),
                 Some(json!("priority")),
                 None,
                 Some("priority"),
@@ -7914,40 +8023,90 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             ),
             (
                 FastMode::Enabled,
-                true,
+                Some("priority"),
                 Some(json!("flex")),
                 None,
-                Some("flex"),
-                Some(1_720_000),
+                Some("priority"),
+                Some(6_875_000),
             ),
             (
                 FastMode::Enabled,
-                true,
+                Some("priority"),
+                Some(json!("ultrafast")),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (
+                FastMode::Enabled,
+                Some("priority"),
+                Some(json!("auto")),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (FastMode::Enabled, None, None, None, None, Some(3_437_500)),
+            (
+                FastMode::Enabled,
+                None,
+                Some(json!("default")),
+                None,
+                Some("default"),
+                Some(3_437_500),
+            ),
+            (
+                FastMode::Default,
+                None,
                 Some(json!("ultrafast")),
                 None,
                 Some("ultrafast"),
                 None,
             ),
             (
-                FastMode::Enabled,
-                true,
-                Some(json!("auto")),
-                None,
-                Some("auto"),
-                None,
-            ),
-            (FastMode::Enabled, false, None, None, None, Some(3_437_500)),
-            (
-                FastMode::Enabled,
-                false,
-                Some(json!("default")),
+                FastMode::Ultrafast,
+                Some("ultrafast"),
                 None,
                 Some("default"),
-                Some(3_437_500),
+                Some("ultrafast"),
+                None,
             ),
+            (
+                FastMode::Ultrafast,
+                Some("ultrafast"),
+                Some(json!("priority")),
+                None,
+                Some("ultrafast"),
+                None,
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("ultrafast"),
+                Some(json!("flex")),
+                None,
+                Some("ultrafast"),
+                None,
+            ),
+            (
+                FastMode::Ultrafast,
+                Some("priority"),
+                Some(json!("priority")),
+                None,
+                Some("priority"),
+                Some(6_875_000),
+            ),
+            (FastMode::Ultrafast, None, None, None, None, Some(3_437_500)),
         ] {
             let store = Arc::new(MemoryAccountStore::default());
-            create_account(&store, "acct_provider_contract").await;
+            create_account_with_plan(&store, "acct_provider_contract", "pro").await;
+            // 同名模型的聚合画像来自另一个套餐，故意与本次所选账号声明相反
+            let other = "acct_other_tier_catalog";
+            create_account_with_plan(&store, other, "plus").await;
+            let selected_tiers: &[&str] = advertised_tier.as_slice();
+            let other_tiers: &[&str] = if advertised_tier.is_some() {
+                &[]
+            } else {
+                &["priority", "ultrafast"]
+            };
             let mut created =
                 json!({"type":"response.created","response":{"id":"resp_tier","model":"gpt-5.4"}});
             let mut completed = json!({
@@ -7978,6 +8137,7 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
                                 |tier| format!("model=gpt-5.4;tier={tier}"),
                             );
                             assert_eq!(request.headers()["x-codex-routing-hint"], expected_hint);
+                            assert!(!request.headers().contains_key("openai-service-tier"));
                             response.headers_mut().insert(
                                 "sec-websocket-extensions",
                                 "permessage-deflate".parse().unwrap(),
@@ -8021,34 +8181,115 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
             if let Some(requested) = &requested {
                 body.insert("service_tier".to_owned(), json!(requested));
             }
+            let incoming_tier_header = match expected_tier {
+                Some("default") => Some("ultrafast"),
+                Some(_) => Some("default"),
+                None => None,
+            };
+            let mut protocol_context =
+                Map::from_iter([("use_websocket".to_owned(), json!(use_websocket))]);
+            if let Some(stale) = incoming_tier_header {
+                protocol_context.insert(
+                    "opaque_request_headers".to_owned(),
+                    json!([["openai-service-tier", STANDARD.encode(stale)]]),
+                );
+            }
             let payload = ProtocolPayload::json_object("openai", body.clone())
                 .expect("payload")
-                .with_context(Map::from_iter([(
-                    "use_websocket".to_owned(),
-                    json!(use_websocket),
-                )]));
+                .with_context(protocol_context);
             let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
             let original = operation.clone();
-            let mut stream = provider_with_base_url(&store, base_url)
+            let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+                &store,
+                base_url,
+                None,
+                &[
+                    ("acct_provider_contract", "gpt-5.4", selected_tiers),
+                    (other, "gpt-5.4", other_tiers),
+                ],
+            )
+            .await;
+            let catalog = provider.query_model_capabilities().await.unwrap();
+            let groups: Vec<_> = (1..=2)
+                .map(|id| {
+                    gateway_core::routing::AccountGroupId::new(format!("grp_{id:032x}")).unwrap()
+                })
+                .collect();
+            let provider_kind = ProviderKind::new("openai").unwrap();
+            // 同一个 Key 绑定两个互不相交的账号组，另一个组不能改写本次账号的档位
+            let scope = Arc::new(FrozenAccountScope::new(
+                Arc::new(
+                    RuntimeAccountDirectory::new(
+                        ["acct_provider_contract", other]
+                            .into_iter()
+                            .zip(&groups)
+                            .map(|(id, group)| {
+                                (
+                                    ProviderAccountId::new(id).unwrap(),
+                                    RuntimeAccount::new(
+                                        provider_kind.clone(),
+                                        [group.clone()].into(),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    )
+                    .with_group_fast_modes(
+                        [
+                            (groups[0].clone(), fast_mode),
+                            (
+                                groups[1].clone(),
+                                if fast_mode == FastMode::Disabled {
+                                    FastMode::Enabled
+                                } else {
+                                    FastMode::Disabled
+                                },
+                            ),
+                        ]
+                        .into(),
+                    ),
+                ),
+                ClientRoutingScope::restricted(
+                    groups
+                        .iter()
+                        .map(|id| {
+                            gateway_core::routing::RoutingGroupSnapshot::new(
+                                id.clone(),
+                                id.to_string(),
+                            )
+                        })
+                        .collect(),
+                    groups.into_iter().collect(),
+                    [provider_kind].into(),
+                )
+                .unwrap(),
+            ));
+            let context = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new("req_service_tier").unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now() + Duration::from_secs(30),
+                account_policy(),
+                AccountAttemptContext::new(
+                    BTreeSet::new(),
+                    Some(ProviderAccountId::new("acct_provider_contract").unwrap()),
+                    None,
+                )
+                .with_account_scope(scope),
+                None,
+                CancellationToken::new(),
+            );
+            let mut stream = provider
                 .execute(
                     planned_request_with_presentation(
                         "openai",
                         operation.clone(),
                         "gpt-5.4",
-                        supports_priority.then(|| {
-                            gateway_core::routing::ModelPresentation::new(None, None)
-                                .with_service_tiers(vec![
-                                    gateway_core::routing::ModelServiceTier::new(
-                                        "priority", "fast", "Fast",
-                                    ),
-                                ])
-                        }),
+                        catalog[0].presentation().cloned(),
                     ),
-                    context_with_fast_policy(
-                        "req_service_tier",
-                        CancellationToken::new(),
-                        fast_mode,
-                    ),
+                    context,
                 )
                 .await
                 .expect("provider stream");
@@ -8084,6 +8325,9 @@ async fn responses_should_observe_and_bill_the_outbound_service_tier_on_both_tra
                     |tier| format!("model=gpt-5.4;tier={tier}"),
                 );
                 assert_eq!(requests[0].headers["x-codex-routing-hint"], expected_hint);
+                if let Some(tier) = expected_tier {
+                    assert_eq!(requests[0].headers["openai-service-tier"], tier);
+                }
                 captured_request_body(&requests[0])
             } else {
                 websocket_server
@@ -11862,6 +12106,88 @@ async fn quota_continuation_full_client_replay_selects_another_account() {
 }
 
 #[tokio::test]
+async fn fast_policy_skips_oauth_guardian_housekeeper_only() {
+    for (turn_metadata, expected_tier) in [
+        // Housekeeper 跳过强制加速，保持原始档位
+        (json!({"turn_trigger": "guardian_housekeeper"}), None),
+        // Reviewer 与 Classifier 不是 Housekeeper，仍按账号目录应用强制档位
+        (
+            json!({"thread_source": "guardian_review", "turn_trigger": "guardian_review"}),
+            Some("ultrafast"),
+        ),
+        (
+            json!({"thread_source": "guardian_classifier", "turn_trigger": "guardian_classifier"}),
+            Some("ultrafast"),
+        ),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account_with_plan(&store, "acct_provider_contract", "pro").await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hk\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_hk\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                ),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+            &store,
+            server.uri(),
+            None,
+            &[(
+                "acct_provider_contract",
+                "gpt-6.2-sol",
+                &["priority", "ultrafast"],
+            )],
+        )
+        .await;
+        let body = Map::from_iter([
+            ("model".to_owned(), json!("gpt-6.2-sol")),
+            ("input".to_owned(), json!("check")),
+            (
+                "client_metadata".to_owned(),
+                json!({
+                    "x-openai-subagent": "guardian",
+                    "x-codex-turn-metadata": turn_metadata.to_string(),
+                }),
+            ),
+        ]);
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body)
+                .unwrap()
+                .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+        ));
+        let mut stream = provider
+            .execute(
+                planned_request_for_model("openai", operation, "gpt-6.2-sol"),
+                context_with_fast_policy(
+                    "req_housekeeper_skip",
+                    CancellationToken::new(),
+                    FastMode::Ultrafast,
+                ),
+            )
+            .await
+            .expect("provider stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap();
+        let sent = captured_request_body(&requests[0]);
+        assert_eq!(
+            sent.get("service_tier").and_then(Value::as_str),
+            expected_tier,
+            "turn_metadata={turn_metadata}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_outbound_tier() {
     const ACCOUNT: &str = "acct_provider_contract";
     let store = Arc::new(MemoryAccountStore::default());
@@ -11875,7 +12201,7 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
                 // 提示头只在首次握手发送；后续档位由各自 response.create 正文指定
                 assert_eq!(
                     request.headers()["x-codex-routing-hint"],
-                    "model=gpt-5.4;tier=default"
+                    "model=gpt-6.2-sol;tier=default"
                 );
                 response.headers_mut().insert(
                     "sec-websocket-extensions",
@@ -11883,7 +12209,7 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
                 );
             })
             .await;
-        for (index, tier) in ["default", "priority", "default", "default"]
+        for (index, tier) in ["default", "priority", "ultrafast", "default"]
             .into_iter()
             .enumerate()
         {
@@ -11898,11 +12224,11 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
                     .map(|previous| json!(format!("resp_fast_turn_{previous}")))
             );
             websocket.send(Message::Text(json!({
-                "type":"response.created", "response":{"id":format!("resp_fast_turn_{index}"),"model":"gpt-5.4"}
+                "type":"response.created", "response":{"id":format!("resp_fast_turn_{index}"),"model":"gpt-6.2-sol"}
             }).to_string().into())).await.unwrap();
             websocket.send(Message::Text(json!({
                 "type":"response.completed", "response":{
-                    "id":format!("resp_fast_turn_{index}"), "model":"gpt-5.4", "status":"completed", "output":[],
+                    "id":format!("resp_fast_turn_{index}"), "model":"gpt-6.2-sol", "status":"completed", "output":[],
                     "service_tier":"priority", "usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":25,"cache_write_tokens":0},"total_tokens":110}
                 }
             }).to_string().into())).await.unwrap();
@@ -11914,7 +12240,13 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
             "all four turns must use the same upstream connection"
         );
     });
-    let provider = provider_with_base_url(&store, base_url);
+    let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+        &store,
+        base_url,
+        None,
+        &[(ACCOUNT, "gpt-6.2-sol", &["priority", "ultrafast"])],
+    )
+    .await;
     let mut session_state = ProviderSessionState::new(
         "openai",
         Map::from_iter([
@@ -11927,11 +12259,11 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         ]),
     )
     .unwrap();
-    for (index, fast_mode) in [
-        FastMode::Default,
-        FastMode::Enabled,
-        FastMode::Disabled,
-        FastMode::Default,
+    for (index, (fast_mode, expected_tier, expected_cost)) in [
+        (FastMode::Default, "default", 2_525_000),
+        (FastMode::Enabled, "priority", 5_050_000),
+        (FastMode::Ultrafast, "ultrafast", 15_150_000),
+        (FastMode::Disabled, "default", 2_525_000),
     ]
     .into_iter()
     .enumerate()
@@ -11939,8 +12271,7 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         let previous = index
             .checked_sub(1)
             .map(|index| format!("resp_fast_turn_{index}"));
-        let mut body =
-            json!({"model":"gpt-5.4","input":"next turn","service_tier":"default","store":false});
+        let mut body = json!({"model":"gpt-6.2-sol","input":"next turn","service_tier":"default","store":false});
         if let Some(previous) = &previous {
             body["previous_response_id"] = json!(previous);
         }
@@ -11975,8 +12306,7 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
             RequestAttemptContext::new(
                 ModelRequestId::new(format!("req_fast_turn_{index}")).unwrap(),
                 key,
-            )
-            .with_fast_mode(fast_mode),
+            ),
             NonZeroU32::new(1).unwrap(),
             SystemTime::now() + Duration::from_secs(30),
             account_policy(),
@@ -11985,7 +12315,12 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
                 None,
                 Some(ProviderAccountStateOwner::new(provider_kind, account)),
             )
-            .with_account_scope(contract_account_scope()),
+            .with_account_scope(Arc::new(
+                contract_account_scope()
+                    .as_ref()
+                    .clone()
+                    .with_fast_mode_override(Some(fast_mode)),
+            )),
             binding,
             CancellationToken::new(),
         )
@@ -11996,19 +12331,7 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
         });
         let mut stream = Arc::clone(&provider)
             .execute(
-                planned_request_with_presentation(
-                    "openai",
-                    operation,
-                    "gpt-5.4",
-                    Some(
-                        gateway_core::routing::ModelPresentation::new(None, None)
-                            .with_service_tiers(vec![
-                                gateway_core::routing::ModelServiceTier::new(
-                                    "priority", "fast", "Fast",
-                                ),
-                            ]),
-                    ),
-                ),
+                planned_request_for_model("openai", operation, "gpt-6.2-sol"),
                 context,
             )
             .await
@@ -12045,24 +12368,614 @@ async fn fast_policy_changes_preserve_the_websocket_continuation_and_meter_each_
                 WebSocketPoolKind::Reuse
             })
         );
-        assert_eq!(
-            observed_tier.as_deref(),
-            Some(if fast_mode == FastMode::Enabled {
-                "priority"
-            } else {
-                "default"
-            })
-        );
-        assert_eq!(
-            costs,
-            vec![if fast_mode == FastMode::Enabled {
-                6_875_000
-            } else {
-                3_437_500
-            }]
-        );
+        assert_eq!(observed_tier.as_deref(), Some(expected_tier));
+        assert_eq!(costs, vec![expected_cost]);
     }
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_tier_header_only_disabled_and_privacy_rewrite_sync_headers_and_billing() {
+    use crate::transport::privacy::{policy, rule};
+    use gateway_core::settings::privacy::{PrivacyAction, PrivacyScope};
+
+    let completed = json!({
+        "type":"response.completed",
+        "response":{
+            "id":"resp_late_tier","model":"gpt-6.2-sol","status":"completed","output":[],
+            "usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":25,"cache_write_tokens":0},"total_tokens":110}
+        }
+    });
+    let sse = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_late_tier\",\"model\":\"gpt-6.2-sol\"}}}}\n\nevent: response.completed\ndata: {completed}\n\n"
+    );
+
+    // 1. 仅通过请求头传 priority 且正文省略 service_tier 时，Disabled 须写入 default 并同步请求头
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account_with_plan(&store, "acct_provider_contract", "pro").await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+            &store,
+            server.uri(),
+            None,
+            &[(
+                "acct_provider_contract",
+                "gpt-6.2-sol",
+                &["priority", "ultrafast"],
+            )],
+        )
+        .await;
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                Map::from_iter([
+                    ("model".to_owned(), json!("gpt-6.2-sol")),
+                    ("input".to_owned(), json!("hello")),
+                ]),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([
+                ("use_websocket".to_owned(), json!(false)),
+                (
+                    "opaque_request_headers".to_owned(),
+                    json!([["openai-service-tier", STANDARD.encode("priority")]]),
+                ),
+            ])),
+        ));
+        let context = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_header_only_disabled").unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(Arc::new(
+                contract_account_scope()
+                    .as_ref()
+                    .clone()
+                    .with_fast_mode_override(Some(FastMode::Disabled)),
+            )),
+            None,
+            CancellationToken::new(),
+        );
+        let mut stream = provider
+            .execute(
+                planned_request_for_model("openai", operation, "gpt-6.2-sol"),
+                context,
+            )
+            .await
+            .unwrap();
+        let mut costs = Vec::new();
+        while let Some(event) = stream.next().await {
+            for fact in event.unwrap().canonical_facts() {
+                if let GatewayEvent::CalculatedCost(cost) = fact {
+                    costs.push(cost.total().amount().scaled());
+                }
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].headers["x-codex-routing-hint"],
+            "model=gpt-6.2-sol;tier=default"
+        );
+        assert_eq!(requests[0].headers["openai-service-tier"], "default");
+        assert_eq!(
+            captured_request_body(&requests[0])["service_tier"],
+            "default"
+        );
+        assert_eq!(costs, vec![2_525_000]);
+    }
+
+    // 2. 隐私规则在出站前将 ultrafast 改写为 default 时，路由提示、档位头与计费均须与最终正文一致
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account_with_plan(&store, "acct_provider_contract", "pro").await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+            &store,
+            server.uri(),
+            None,
+            &[(
+                "acct_provider_contract",
+                "gpt-6.2-sol",
+                &["priority", "ultrafast"],
+            )],
+        )
+        .await;
+        let mut downgrade = rule(
+            PrivacyScope::RequestBody,
+            "$.service_tier",
+            PrivacyAction::SetValue,
+        );
+        downgrade.steps[0].value = json!("default");
+        let compiled_privacy =
+            provider_openai::transport::privacy::compile(&policy(vec![downgrade])).unwrap();
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                Map::from_iter([
+                    ("model".to_owned(), json!("gpt-6.2-sol")),
+                    ("input".to_owned(), json!("hello")),
+                ]),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([
+                ("use_websocket".to_owned(), json!(false)),
+                (
+                    "opaque_request_headers".to_owned(),
+                    json!([["openai-service-tier", STANDARD.encode("ultrafast")]]),
+                ),
+            ])),
+        ));
+        let context = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_privacy_downgrade_tier").unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            )
+            .with_privacy(Some(compiled_privacy)),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy(),
+            AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(Arc::new(
+                contract_account_scope()
+                    .as_ref()
+                    .clone()
+                    .with_fast_mode_override(Some(FastMode::Ultrafast)),
+            )),
+            None,
+            CancellationToken::new(),
+        );
+        let mut stream = provider
+            .execute(
+                planned_request_for_model("openai", operation, "gpt-6.2-sol"),
+                context,
+            )
+            .await
+            .unwrap();
+        let mut costs = Vec::new();
+        let mut observed_tiers = Vec::new();
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if let Some(observation) = event.response_observation() {
+                observed_tiers.push(observation.service_tier().map(str::to_owned));
+            }
+            for fact in event.canonical_facts() {
+                if let GatewayEvent::CalculatedCost(cost) = fact {
+                    costs.push(cost.total().amount().scaled());
+                }
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].headers["x-codex-routing-hint"],
+            "model=gpt-6.2-sol;tier=default"
+        );
+        assert_eq!(requests[0].headers["openai-service-tier"], "default");
+        assert_eq!(
+            captured_request_body(&requests[0])["service_tier"],
+            "default"
+        );
+        assert_eq!(costs, vec![2_525_000]);
+        assert!(!observed_tiers.is_empty());
+        assert!(
+            observed_tiers
+                .iter()
+                .all(|tier| tier.as_deref() == Some("default"))
+        );
+    }
+
+    // 3. attempt 中间件注入与正文冲突的 OpenAI-Service-Tier 时，最终 HTTP 边界仍强制与正文对账
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account_with_plan(&store, "acct_provider_contract", "pro").await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_mw_tier\",\"model\":\"gpt-6.2-sol\"}}}}\n\nevent: response.completed\ndata: {completed}\n\n"
+                ),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+            &store,
+            server.uri(),
+            None,
+            &[(
+                "acct_provider_contract",
+                "gpt-6.2-sol",
+                &["priority", "ultrafast"],
+            )],
+        )
+        .await;
+        let middleware = Arc::new(RecordingMiddleware {
+            observed: Arc::new(Mutex::new(Vec::new())),
+            replacement: ("metadata".to_owned(), json!({"mw":"ok"})),
+            request_headers: vec![MiddlewareHeader::new(
+                "openai-service-tier",
+                Bytes::from_static(b"priority"),
+            )],
+        });
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "openai",
+                Map::from_iter([
+                    ("model".to_owned(), json!("gpt-6.2-sol")),
+                    ("input".to_owned(), json!("hello")),
+                    ("service_tier".to_owned(), json!("default")),
+                ]),
+            )
+            .unwrap()
+            .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+        ));
+        let mut stream = provider
+            .execute(
+                planned_request_for_model("openai", operation, "gpt-6.2-sol"),
+                context_with_middleware("req_mw_conflict_tier", middleware, FastMode::Default),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].headers["openai-service-tier"], "default");
+        assert_eq!(
+            captured_request_body(&requests[0])["service_tier"],
+            "default"
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_plan_cold_account_fails_closed_synchronously_then_uses_own_background_catalog() {
+    use std::sync::{
+        Condvar,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+
+    struct GatedCatalogResponder {
+        hits: Arc<AtomicUsize>,
+        hit_notify: Arc<Notify>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        body: Value,
+    }
+
+    impl wiremock::Respond for GatedCatalogResponder {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            self.hit_notify.notify_one();
+            let (lock, cvar) = &*self.release;
+            let guard = lock.lock().unwrap();
+            let _ = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                .unwrap();
+            ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+
+    let sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bg\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bg\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    );
+
+    // 场景 A：同套餐首号 acct_pro_a 无 ultrafast，冷号 acct_pro_b 有 ultrafast；
+    // 推理热路径必须零等待 fail-closed，待单飞后台补采完成后后续请求才启用 acct_pro_b 的 ultrafast
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account_with_plan(&store, "acct_pro_a", "pro").await;
+        create_account_with_plan(&store, "acct_pro_b", "pro").await;
+
+        let catalog_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/codex/models"))
+            .and(wiremock::matchers::header(
+                "chatgpt-account-id",
+                "chatgpt-acct_pro_a",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": [{"slug": "gpt-6.2-sol", "display_name": "gpt-6.2-sol", "supported_in_api": true, "service_tiers": []}]
+            })))
+            .expect(1)
+            .mount(&catalog_server)
+            .await;
+
+        let b_hits = Arc::new(AtomicUsize::new(0));
+        let b_hit_notify = Arc::new(Notify::new());
+        let b_release = Arc::new((Mutex::new(false), Condvar::new()));
+        Mock::given(method("GET"))
+            .and(path("/codex/models"))
+            .and(wiremock::matchers::header(
+                "chatgpt-account-id",
+                "chatgpt-acct_pro_b",
+            ))
+            .respond_with(GatedCatalogResponder {
+                hits: Arc::clone(&b_hits),
+                hit_notify: Arc::clone(&b_hit_notify),
+                release: Arc::clone(&b_release),
+                body: json!({
+                    "models": [{
+                        "slug": "gpt-6.2-sol",
+                        "display_name": "gpt-6.2-sol",
+                        "supported_in_api": true,
+                        "service_tiers": [{"id": "ultrafast", "name": "Ultrafast", "description": "Ultrafast"}]
+                    }]
+                }),
+            })
+            .expect(1)
+            .mount(&catalog_server)
+            .await;
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+
+        let profile = wire_profile();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let catalog = Arc::new(CodexCredentialCatalogService::new(
+            store.repository(),
+            profile.clone(),
+            http.clone(),
+            catalog_server.uri(),
+            catalog_cache(),
+        ));
+        catalog.refresh_catalogs().await.unwrap();
+        let leases = Arc::new(TestLeaseCoordinator::default());
+        let quota = Arc::new(CodexCredentialQuotaService::new(
+            store.repository(),
+            profile.clone(),
+            http.clone(),
+            upstream.uri(),
+            Arc::new(MemoryCooldownPort::new()),
+            Arc::clone(&leases) as Arc<dyn ProviderLeasePort>,
+            crate::support::runtime_policy(),
+        ));
+        let feedback = Arc::new(AccountFeedbackStats::default());
+        let selector = Arc::new(CodexCredentialSelector::new(
+            ProviderKind::new("openai").unwrap(),
+            store.repository(),
+            leases,
+            Arc::new(MemorySessionAffinity::default()),
+            Arc::clone(&quota),
+            Arc::clone(&feedback),
+            CodexCookiePolicy::official().unwrap(),
+        ));
+        let provider = Arc::new(
+            CodexProvider::new(
+                selector,
+                catalog,
+                quota,
+                feedback,
+                http,
+                profile,
+                upstream.uri(),
+                Arc::new(CodexWebSocketPool::default()),
+                u32::try_from(DEFAULT_STREAM_MAX_RETRIES).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let provider_kind = ProviderKind::new("openai").unwrap();
+        let scope = Arc::new(
+            FrozenAccountScope::new(
+                Arc::new(RuntimeAccountDirectory::new(
+                    ["acct_pro_a", "acct_pro_b"]
+                        .into_iter()
+                        .map(|id| {
+                            (
+                                ProviderAccountId::new(id).unwrap(),
+                                RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                            )
+                        })
+                        .collect(),
+                )),
+                ClientRoutingScope::all_accounts(),
+            )
+            .with_fast_mode_override(Some(FastMode::Ultrafast)),
+        );
+        let run_for_b = |req_id: &'static str| {
+            let provider = Arc::clone(&provider);
+            let scope = Arc::clone(&scope);
+            async move {
+                let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object(
+                        "openai",
+                        Map::from_iter([
+                            ("model".to_owned(), json!("gpt-6.2-sol")),
+                            ("input".to_owned(), json!("hello")),
+                        ]),
+                    )
+                    .unwrap()
+                    .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+                ));
+                let context = AttemptContext::new(
+                    RequestAttemptContext::new(
+                        ModelRequestId::new(req_id).unwrap(),
+                        ClientApiKeyId::new("key_openai_contract").unwrap(),
+                    ),
+                    NonZeroU32::MIN,
+                    SystemTime::now() + Duration::from_secs(30),
+                    account_policy(),
+                    AccountAttemptContext::new(
+                        BTreeSet::new(),
+                        Some(ProviderAccountId::new("acct_pro_b").unwrap()),
+                        None,
+                    )
+                    .with_account_scope(scope),
+                    None,
+                    CancellationToken::new(),
+                );
+                let mut stream = provider
+                    .execute(
+                        planned_request_for_model("openai", operation, "gpt-6.2-sol"),
+                        context,
+                    )
+                    .await
+                    .unwrap();
+                while let Some(event) = stream.next().await {
+                    event.unwrap();
+                }
+            }
+        };
+
+        // 冷号第 1 与第 2 次请求均在目录被门控阻塞时立即完成，且不触发重复后台抓取
+        timeout(Duration::from_secs(2), run_for_b("req_cold_1"))
+            .await
+            .expect("cold account must not block on catalog fetch");
+        timeout(Duration::from_secs(2), b_hit_notify.notified())
+            .await
+            .expect("background fetch must start");
+        timeout(Duration::from_secs(2), run_for_b("req_cold_2"))
+            .await
+            .expect("second cold request must not block or duplicate fetch");
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+
+        let before_ready = upstream.received_requests().await.unwrap();
+        assert_eq!(before_ready.len(), 2);
+        for req in &before_ready {
+            assert_eq!(captured_request_body(req).get("service_tier"), None);
+            assert_eq!(req.headers["x-codex-routing-hint"], "model=gpt-6.2-sol");
+        }
+
+        // 放行后台目录抓取，待缓存落定后后续请求使用 acct_pro_b 自身声明的 ultrafast
+        {
+            let (lock, cvar) = &*b_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            run_for_b("req_warm_after_bg").await;
+            let requests = upstream.received_requests().await.unwrap();
+            let last = requests.last().unwrap();
+            if captured_request_body(last)
+                .get("service_tier")
+                .and_then(Value::as_str)
+                == Some("ultrafast")
+            {
+                assert_eq!(
+                    last.headers["x-codex-routing-hint"],
+                    "model=gpt-6.2-sol;tier=ultrafast"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "warmed background catalog must advertise ultrafast for acct_pro_b"
+            );
+            tokio::task::yield_now().await;
+        }
+        catalog_server.verify().await;
+    }
+
+    // 场景 B：同套餐首号 acct_pro_a 声明 ultrafast，但 acct_pro_b 未声明；无论冷热都绝不能借用首号档位
+    {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account_with_plan(&store, "acct_pro_a", "pro").await;
+        create_account_with_plan(&store, "acct_pro_b", "pro").await;
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(2)
+            .mount(&upstream)
+            .await;
+        let (provider, _catalog_server) = provider_with_catalog_tiers_and_policy(
+            &store,
+            upstream.uri(),
+            None,
+            &[
+                ("acct_pro_a", "gpt-6.2-sol", &["priority", "ultrafast"]),
+                ("acct_pro_b", "gpt-6.2-sol", &[]),
+            ],
+        )
+        .await;
+        let provider_kind = ProviderKind::new("openai").unwrap();
+        let scope = Arc::new(
+            FrozenAccountScope::new(
+                Arc::new(RuntimeAccountDirectory::new(
+                    ["acct_pro_a", "acct_pro_b"]
+                        .into_iter()
+                        .map(|id| {
+                            (
+                                ProviderAccountId::new(id).unwrap(),
+                                RuntimeAccount::new(provider_kind.clone(), BTreeSet::new()),
+                            )
+                        })
+                        .collect(),
+                )),
+                ClientRoutingScope::all_accounts(),
+            )
+            .with_fast_mode_override(Some(FastMode::Ultrafast)),
+        );
+        for req_id in ["req_no_borrow_1", "req_no_borrow_2"] {
+            let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(
+                    "openai",
+                    Map::from_iter([
+                        ("model".to_owned(), json!("gpt-6.2-sol")),
+                        ("input".to_owned(), json!("hello")),
+                    ]),
+                )
+                .unwrap()
+                .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+            ));
+            let context = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new(req_id).unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now() + Duration::from_secs(30),
+                account_policy(),
+                AccountAttemptContext::new(
+                    BTreeSet::new(),
+                    Some(ProviderAccountId::new("acct_pro_b").unwrap()),
+                    None,
+                )
+                .with_account_scope(Arc::clone(&scope)),
+                None,
+                CancellationToken::new(),
+            );
+            let mut stream = Arc::clone(&provider)
+                .execute(
+                    planned_request_for_model("openai", operation, "gpt-6.2-sol"),
+                    context,
+                )
+                .await
+                .unwrap();
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+        let requests = upstream.received_requests().await.unwrap();
+        for req in &requests {
+            assert_eq!(captured_request_body(req).get("service_tier"), None);
+            assert_eq!(req.headers["x-codex-routing-hint"], "model=gpt-6.2-sol");
+        }
+    }
 }
 
 #[tokio::test]

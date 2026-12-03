@@ -62,6 +62,11 @@ async fn update_global<S>(
 where
     S: SessionState + Send + Sync,
 {
+    if request.mode == FastMode::Ultrafast {
+        return Err(AdminError::bad_request(
+            "全局快速模式暂不支持 ultrafast，请在账号分组中配置",
+        ));
+    }
     let view = state
         .admin_services()
         .accounts()
