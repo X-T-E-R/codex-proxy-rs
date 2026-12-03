@@ -18,6 +18,22 @@ use super::security::{CodexCredentialCodec, CodexCredentialDataError, CodexRunti
 use super::types::{CodexCredentialData, CodexOAuthSecret};
 
 const PROVIDER_NAME: &str = "openai";
+const MAX_REFRESH_COOKIE_MERGE_ATTEMPTS: usize = 4;
+
+pub(crate) enum RefreshSecretStateWrite {
+    ClearReady,
+    Preserve,
+    Terminal(CredentialState, AccountErrorReason, Option<String>),
+}
+
+pub(crate) struct RefreshSecretWrite<'a> {
+    pub(crate) expected_secret: &'a CodexOAuthSecret,
+    pub(crate) next_secret: CodexOAuthSecret,
+    pub(crate) access_token_expires_at: Option<SystemTime>,
+    pub(crate) next_refresh_at: Option<SystemTime>,
+    pub(crate) preserve_early_revocation: bool,
+    pub(crate) account_state: RefreshSecretStateWrite,
+}
 
 #[derive(Clone)]
 pub struct CodexCredentialRepository {
@@ -52,39 +68,14 @@ impl CodexCredentialRepository {
             .await?;
         // load_credential 已校验凭据版本；套餐与额度可在 RT exchange 期间更新，
         // 这些运行时事实变化不能使已成功轮换的 token 丢失
-        let mut data = CodexCredentialCodec::decode_complete(&current.credential)?;
-        let oauth = data
-            .oauth_mut()
-            .ok_or(CredentialRepositoryError::InvalidCredentialData(None))?;
-        oauth.access_token = secret.access_token.expose_secret().to_owned();
-        oauth.refresh_token = secret
-            .refresh_token
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        oauth.id_token = secret
-            .id_token
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        let credential = CodexCredentialCodec::encode_complete(data)?;
-        let update = CredentialCasUpdate::new(
-            account.id().clone(),
-            account.revision(),
-            unchanged_profile(account),
-            credential,
-            secret.refresh_token.is_some(),
+        let update = build_oauth_secret_cas_update(
+            &current,
+            &secret,
             access_token_expires_at,
             next_refresh_at,
-        )
-        .map_err(|source| {
-            CredentialRepositoryError::InvalidCredentialData(Some(ErrorSource::new(source)))
-        })?
-        .preserving_profile()
-        .with_account_state(
-            oauth_account_state(account, CredentialState::Ready),
-            SystemTime::now(),
-            None,
-            None,
-        );
+            false,
+            &RefreshSecretStateWrite::ClearReady,
+        )?;
         cas_revision(self.store.compare_and_swap_credential(update).await?)
     }
 
@@ -102,42 +93,105 @@ impl CodexCredentialRepository {
             .store
             .load_credential(account.id(), account.revision())
             .await?;
-        let mut data = CodexCredentialCodec::decode_complete(&current.credential)?;
-        let oauth = data
-            .oauth_mut()
-            .ok_or(CredentialRepositoryError::InvalidCredentialData(None))?;
-        oauth.access_token = secret.access_token.expose_secret().to_owned();
-        oauth.refresh_token = secret
-            .refresh_token
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        oauth.id_token = secret
-            .id_token
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        let credential = CodexCredentialCodec::encode_complete(data)?;
-        let mut update = CredentialCasUpdate::new(
-            account.id().clone(),
-            account.revision(),
-            unchanged_profile(account),
-            credential,
-            secret.refresh_token.is_some(),
+        let state_write = match terminal_state {
+            Some((credential_state, error_reason, message)) => {
+                RefreshSecretStateWrite::Terminal(credential_state, error_reason, message)
+            }
+            None => RefreshSecretStateWrite::Preserve,
+        };
+        let update = build_oauth_secret_cas_update(
+            &current,
+            &secret,
             access_token_expires_at,
             next_refresh_at,
-        )
-        .map_err(|source| {
-            CredentialRepositoryError::InvalidCredentialData(Some(ErrorSource::new(source)))
-        })?
-        .preserving_profile();
-        if let Some((credential_state, error_reason, message)) = terminal_state {
-            update = update.with_account_state(
-                oauth_account_state(account, credential_state),
-                SystemTime::now(),
-                Some(error_reason),
-                message,
-            );
-        }
+            false,
+            &state_write,
+        )?;
         cas_revision(self.store.compare_and_swap_credential(update).await?)
+    }
+
+    /// 持久化刷新产出的新令牌；若在途仅因 Cookie 写入等非令牌变更推进了版本，
+    /// 则在最新凭据文档上合并新令牌并重试 CAS，不覆盖真正的重新授权或并发轮换
+    pub(crate) async fn persist_refreshed_oauth_secret(
+        &self,
+        account: &ProviderAccount,
+        write: RefreshSecretWrite<'_>,
+    ) -> Result<CredentialRevision, CredentialRepositoryError> {
+        let RefreshSecretWrite {
+            expected_secret,
+            next_secret,
+            access_token_expires_at,
+            next_refresh_at,
+            preserve_early_revocation,
+            account_state,
+        } = write;
+        for attempt in 0..MAX_REFRESH_COOKIE_MERGE_ATTEMPTS {
+            let loaded = if attempt == 0 {
+                match self
+                    .store
+                    .load_credential(account.id(), account.revision())
+                    .await
+                {
+                    Ok(loaded) => loaded,
+                    Err(error) if error.kind() == gateway_core::error::StoreErrorKind::Conflict => {
+                        self.load_mergeable_oauth_credential(account, expected_secret)
+                            .await?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                self.load_mergeable_oauth_credential(account, expected_secret)
+                    .await?
+            };
+            let data = CodexCredentialCodec::decode_complete(&loaded.credential)?;
+            if !oauth_secret_matches(&data, expected_secret) {
+                return Err(CredentialRepositoryError::RevisionConflict(None));
+            }
+            let update = build_oauth_secret_cas_update(
+                &loaded,
+                &next_secret,
+                access_token_expires_at,
+                next_refresh_at,
+                preserve_early_revocation,
+                &account_state,
+            )?;
+            match self.store.compare_and_swap_credential(update).await? {
+                CredentialCasOutcome::Updated(revision) => return Ok(revision),
+                CredentialCasOutcome::Conflict => continue,
+            }
+        }
+        Err(CredentialRepositoryError::RevisionConflict(None))
+    }
+
+    /// 当 OAuth 令牌本身未被其他写入替换时，读取最新账号快照以识别并发 401 状态变化
+    pub(crate) async fn load_current_oauth_account_if_same_secret(
+        &self,
+        account: &ProviderAccount,
+        expected_secret: &CodexOAuthSecret,
+    ) -> Result<ProviderAccount, CredentialRepositoryError> {
+        let loaded = self
+            .load_mergeable_oauth_credential(account, expected_secret)
+            .await?;
+        Ok(loaded.account)
+    }
+
+    async fn load_mergeable_oauth_credential(
+        &self,
+        account: &ProviderAccount,
+        expected_secret: &CodexOAuthSecret,
+    ) -> Result<LoadedCredential, CredentialRepositoryError> {
+        let loaded = self.store.load_current_credential(account.id()).await?;
+        if loaded.account.provider() != account.provider()
+            || loaded.account.authentication_kind() != account.authentication_kind()
+            || loaded.account.revision() < account.revision()
+        {
+            return Err(CredentialRepositoryError::RevisionConflict(None));
+        }
+        let data = CodexCredentialCodec::decode_complete(&loaded.credential)?;
+        if !oauth_secret_matches(&data, expected_secret) {
+            return Err(CredentialRepositoryError::RevisionConflict(None));
+        }
+        Ok(loaded)
     }
 
     /// 校验账号仍处于期望凭据版本且凭据可解码；允许同版本上的状态/额度事实并发推进
@@ -367,6 +421,63 @@ impl CodexCredentialRepository {
     }
 }
 
+fn build_oauth_secret_cas_update(
+    loaded: &LoadedCredential,
+    secret: &CodexOAuthSecret,
+    access_token_expires_at: Option<SystemTime>,
+    next_refresh_at: Option<SystemTime>,
+    preserve_early_revocation: bool,
+    account_state: &RefreshSecretStateWrite,
+) -> Result<CredentialCasUpdate, CredentialRepositoryError> {
+    let mut data = CodexCredentialCodec::decode_complete(&loaded.credential)?;
+    let oauth = data
+        .oauth_mut()
+        .ok_or(CredentialRepositoryError::InvalidCredentialData(None))?;
+    oauth.access_token = secret.access_token.expose_secret().to_owned();
+    oauth.refresh_token = secret
+        .refresh_token
+        .as_ref()
+        .map(|value| value.expose_secret().to_owned());
+    oauth.id_token = secret
+        .id_token
+        .as_ref()
+        .map(|value| value.expose_secret().to_owned());
+    let credential = CodexCredentialCodec::encode_complete(data)?;
+    let mut update = CredentialCasUpdate::new(
+        loaded.account.id().clone(),
+        loaded.account.revision(),
+        unchanged_profile(&loaded.account),
+        credential,
+        secret.refresh_token.is_some(),
+        access_token_expires_at,
+        next_refresh_at,
+    )
+    .map_err(|source| {
+        CredentialRepositoryError::InvalidCredentialData(Some(ErrorSource::new(source)))
+    })?
+    .preserving_profile();
+    if preserve_early_revocation {
+        update = update.preserving_early_revocation();
+    }
+    update = match account_state {
+        RefreshSecretStateWrite::ClearReady => update.with_account_state(
+            oauth_account_state(&loaded.account, CredentialState::Ready),
+            SystemTime::now(),
+            None,
+            None,
+        ),
+        RefreshSecretStateWrite::Preserve => update,
+        RefreshSecretStateWrite::Terminal(credential_state, error_reason, message) => update
+            .with_account_state(
+                oauth_account_state(&loaded.account, *credential_state),
+                SystemTime::now(),
+                Some(*error_reason),
+                message.clone(),
+            ),
+    };
+    Ok(update)
+}
+
 fn unchanged_profile(account: &ProviderAccount) -> ProviderAccountUpdate {
     ProviderAccountUpdate {
         account_id: account.id().clone(),
@@ -374,6 +485,19 @@ fn unchanged_profile(account: &ProviderAccount) -> ProviderAccountUpdate {
         email: account.email().map(str::to_owned),
         plan_type: account.plan_type().map(str::to_owned),
     }
+}
+
+fn oauth_secret_matches(data: &CodexCredentialData, expected: &CodexOAuthSecret) -> bool {
+    let Some(oauth) = data.oauth() else {
+        return false;
+    };
+    oauth.access_token == expected.access_token.expose_secret()
+        && oauth.refresh_token.as_deref()
+            == expected
+                .refresh_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret)
+        && oauth.id_token.as_deref() == expected.id_token.as_ref().map(ExposeSecret::expose_secret)
 }
 
 fn cas_revision(

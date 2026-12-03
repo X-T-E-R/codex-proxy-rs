@@ -153,6 +153,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             expected_revision,
             profile,
             preserve_profile,
+            preserve_early_revocation,
             credential,
             has_refresh_token,
             access_token_expires_at,
@@ -191,23 +192,56 @@ impl ProviderAccountStore for PgProviderAccountRepository {
                  has_refresh_token = $7, access_token_expires_at = $8,
                  next_refresh_at = $9,
                  credential_state = case
-                   when $10::text is not null
-                   then $10 else credential_state end,
+                   when $10::text is null then credential_state
+                   when $15
+                     and $10 in ('ready', 'unknown')
+                     and (
+                       (credential_state = 'ready' and last_error_reason is not distinct from 'access_token_expired')
+                       or credential_state in ('expired', 'banned', 'invalid')
+                     )
+                   then credential_state
+                   else $10 end,
                  credential_observed_at = case
                    when $10::text is null then credential_observed_at
-                   when $10 = 'ready'
-                     and $12 is not distinct from 'access_token_expired'
-                     and credential_state = 'ready'
-                     and last_error_reason is not distinct from 'access_token_expired'
+                   when (
+                     (
+                       $15
+                       and $10 in ('ready', 'unknown')
+                       and (
+                         (credential_state = 'ready' and last_error_reason is not distinct from 'access_token_expired')
+                         or credential_state in ('expired', 'banned', 'invalid')
+                       )
+                     )
+                     or (
+                       $10 = 'ready'
+                       and $12 is not distinct from 'access_token_expired'
+                       and credential_state = 'ready'
+                       and last_error_reason is not distinct from 'access_token_expired'
+                     )
+                   )
                      and credential_observed_at is not null
                    then credential_observed_at
                    else $11 end,
                  last_error_reason = case
-                   when $10::text is not null
-                   then $12 else last_error_reason end,
+                   when $10::text is null then last_error_reason
+                   when $15
+                     and $10 in ('ready', 'unknown')
+                     and (
+                       (credential_state = 'ready' and last_error_reason is not distinct from 'access_token_expired')
+                       or credential_state in ('expired', 'banned', 'invalid')
+                     )
+                   then last_error_reason
+                   else $12 end,
                  last_error_message = case
-                   when $10::text is not null
-                   then $13 else last_error_message end,
+                   when $10::text is null then last_error_message
+                   when $15
+                     and $10 in ('ready', 'unknown')
+                     and (
+                       (credential_state = 'ready' and last_error_reason is not distinct from 'access_token_expired')
+                       or credential_state in ('expired', 'banned', 'invalid')
+                     )
+                   then last_error_message
+                   else $13 end,
                  updated_at = greatest(now(), updated_at, $11)
              where id = $1 and credential_revision = $2
                and not (
@@ -231,6 +265,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
         .bind(error_reason)
         .bind(message)
         .bind(preserve_profile)
+        .bind(preserve_early_revocation)
         .fetch_optional(&self.pool)
         .await
         .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;

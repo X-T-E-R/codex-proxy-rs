@@ -1089,6 +1089,7 @@ fn prepared_rotation(
         expected_revision,
         profile: credential_profile,
         preserve_profile,
+        preserve_early_revocation: _preserve_early_revocation,
         credential,
         has_refresh_token,
         access_token_expires_at,

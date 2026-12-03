@@ -326,22 +326,36 @@ impl ProviderAccountStore for MemoryAccountStore {
             let early_revoked = loaded.account.credential_state() == CredentialState::Ready
                 && loaded.account.last_error_reason()
                     == Some(gateway_core::account::AccountErrorReason::AccessTokenExpired);
-            let sort_time = if early_revoked {
-                loaded
-                    .account
-                    .credential_observed_at()
-                    .or_else(|| loaded.account.access_token_expires_at())
+            let expiry_due = loaded
+                .account
+                .access_token_expires_at()
+                .is_some_and(|expires_at| expires_at <= query.refresh_due_before());
+            let (rank, sort_time) = if early_revoked {
+                (
+                    0_u8,
+                    loaded
+                        .account
+                        .credential_observed_at()
+                        .or_else(|| loaded.account.access_token_expires_at()),
+                )
+            } else if expiry_due {
+                (
+                    1_u8,
+                    loaded
+                        .account
+                        .access_token_expires_at()
+                        .or_else(|| loaded.account.credential_observed_at()),
+                )
             } else {
-                loaded
-                    .account
-                    .access_token_expires_at()
-                    .or_else(|| loaded.account.credential_observed_at())
+                (
+                    2_u8,
+                    loaded
+                        .account
+                        .credential_observed_at()
+                        .or_else(|| loaded.account.access_token_expires_at()),
+                )
             };
-            (
-                u8::from(!early_revoked),
-                sort_time,
-                loaded.account.id().clone(),
-            )
+            (rank, sort_time, loaded.account.id().clone())
         });
         candidates.truncate(query.limit().get() as usize);
         Ok(candidates)
@@ -392,6 +406,7 @@ impl ProviderAccountStore for MemoryAccountStore {
             expected_revision,
             profile,
             preserve_profile,
+            preserve_early_revocation,
             credential,
             has_refresh_token,
             access_token_expires_at,
@@ -421,30 +436,61 @@ impl ProviderAccountStore for MemoryAccountStore {
         let next = expected_revision
             .next()
             .map_err(|_| store_error(StoreErrorKind::Conflict))?;
-        let credential_state = account_state
-            .as_ref()
-            .map_or(stored.account.credential_state(), |state| {
-                state.credential_state
-            });
-        let last_error_reason = account_state.as_ref().map_or_else(
-            || stored.account.last_error_reason(),
-            |state| state.error_reason,
-        );
-        let last_error_message = account_state.as_ref().map_or_else(
-            || stored.account.last_error_message().map(str::to_owned),
-            |state| state.message.clone(),
-        );
         let already_early_revoked = stored.account.credential_state() == CredentialState::Ready
             && stored.account.last_error_reason()
                 == Some(gateway_core::account::AccountErrorReason::AccessTokenExpired);
-        let credential_observed_at = match account_state.as_ref() {
-            None => stored.account.credential_observed_at(),
-            Some(state) if incoming_early_revoked && already_early_revoked => stored
-                .account
-                .credential_observed_at()
-                .or(Some(state.observed_at)),
-            Some(state) => Some(state.observed_at),
-        };
+        let already_terminal = matches!(
+            stored.account.credential_state(),
+            CredentialState::Expired | CredentialState::Banned | CredentialState::Invalid
+        );
+        let preserve_existing_state = preserve_early_revocation
+            && account_state.as_ref().is_some_and(|state| {
+                matches!(
+                    state.credential_state,
+                    CredentialState::Ready | CredentialState::Unknown
+                )
+            })
+            && (already_early_revoked || already_terminal);
+        let (credential_state, last_error_reason, last_error_message, credential_observed_at) =
+            if preserve_existing_state {
+                (
+                    stored.account.credential_state(),
+                    stored.account.last_error_reason(),
+                    stored.account.last_error_message().map(str::to_owned),
+                    stored
+                        .account
+                        .credential_observed_at()
+                        .or_else(|| account_state.as_ref().map(|state| state.observed_at)),
+                )
+            } else {
+                let credential_state = account_state
+                    .as_ref()
+                    .map_or(stored.account.credential_state(), |state| {
+                        state.credential_state
+                    });
+                let last_error_reason = account_state.as_ref().map_or_else(
+                    || stored.account.last_error_reason(),
+                    |state| state.error_reason,
+                );
+                let last_error_message = account_state.as_ref().map_or_else(
+                    || stored.account.last_error_message().map(str::to_owned),
+                    |state| state.message.clone(),
+                );
+                let credential_observed_at = match account_state.as_ref() {
+                    None => stored.account.credential_observed_at(),
+                    Some(state) if incoming_early_revoked && already_early_revoked => stored
+                        .account
+                        .credential_observed_at()
+                        .or(Some(state.observed_at)),
+                    Some(state) => Some(state.observed_at),
+                };
+                (
+                    credential_state,
+                    last_error_reason,
+                    last_error_message,
+                    credential_observed_at,
+                )
+            };
         let state_observed_at = account_state.as_ref().and(credential_observed_at);
         stored.account = rebuild_account(
             &stored.account,

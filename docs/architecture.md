@@ -917,8 +917,8 @@ credential 与 quota 是两组独立事实：credential refresh 不等于 quota 
 - 账号导入和 OAuth complete（包括重新授权）在 credential 提交、Provider 事实失效及快照发布后，
   由 Admin 共用流程后台读取一次额度；不等待观测完成才返回管理请求，失败记录告警但不回滚账号事务。
   手工和后台 credential refresh 仍不隐式刷新 quota
-- quota refresh、正常推理返回的 rate-limit headers 和后台健康任务汇入同一额度事实；套餐只用于展示与
-  目录 cache 隔离，不创建套餐专属状态机。
+- quota refresh、正常推理返回的 rate-limit headers 和后台健康任务汇入同一额度事实；除上述 OpenAI `free`
+  主动刷新节奏外，套餐只用于展示与目录 cache 隔离，不创建套餐专属状态机。
   OpenAI Provider 将其中明确的套餐变更与额度原子提交，共用凭据版本和观察时间保护；
   空值及 `unknown` 不覆盖套餐，同族泛化值保留具体子类型。Token 刷新保留提交时的账号资料
 

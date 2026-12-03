@@ -408,6 +408,7 @@ impl ProviderAccountStore for MemoryProviderAccountStore {
             expected_revision,
             profile,
             preserve_profile,
+            preserve_early_revocation: _preserve_early_revocation,
             credential,
             has_refresh_token,
             access_token_expires_at,

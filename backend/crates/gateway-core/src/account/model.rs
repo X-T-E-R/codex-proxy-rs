@@ -1301,6 +1301,7 @@ pub struct CredentialCasUpdateParts {
     pub expected_revision: CredentialRevision,
     pub profile: ProviderAccountUpdate,
     pub preserve_profile: bool,
+    pub preserve_early_revocation: bool,
     pub credential: PlaintextCredential,
     pub has_refresh_token: bool,
     pub access_token_expires_at: Option<SystemTime>,
@@ -1315,6 +1316,7 @@ pub struct CredentialCasUpdate {
     expected_revision: CredentialRevision,
     profile: ProviderAccountUpdate,
     preserve_profile: bool,
+    preserve_early_revocation: bool,
     credential: PlaintextCredential,
     has_refresh_token: bool,
     access_token_expires_at: Option<SystemTime>,
@@ -1330,6 +1332,7 @@ impl fmt::Debug for CredentialCasUpdate {
             .field("expected_revision", &self.expected_revision)
             .field("profile", &self.profile)
             .field("preserve_profile", &self.preserve_profile)
+            .field("preserve_early_revocation", &self.preserve_early_revocation)
             .field("credential", &self.credential)
             .field("has_refresh_token", &self.has_refresh_token)
             .field("access_token_expires_at", &self.access_token_expires_at)
@@ -1365,6 +1368,7 @@ impl CredentialCasUpdate {
             expected_revision,
             profile,
             preserve_profile: false,
+            preserve_early_revocation: false,
             credential,
             has_refresh_token,
             access_token_expires_at,
@@ -1377,6 +1381,13 @@ impl CredentialCasUpdate {
     #[must_use]
     pub const fn preserving_profile(mut self) -> Self {
         self.preserve_profile = true;
+        self
+    }
+
+    /// 未轮换出新 AT 时，原子保留并发 401 写入的提前吊销或终态，不将已失效 AT 放回流量
+    #[must_use]
+    pub const fn preserving_early_revocation(mut self) -> Self {
+        self.preserve_early_revocation = true;
         self
     }
 
@@ -1448,6 +1459,7 @@ impl CredentialCasUpdate {
             expected_revision: self.expected_revision,
             profile: self.profile,
             preserve_profile: self.preserve_profile,
+            preserve_early_revocation: self.preserve_early_revocation,
             credential: self.credential,
             has_refresh_token: self.has_refresh_token,
             access_token_expires_at: self.access_token_expires_at,

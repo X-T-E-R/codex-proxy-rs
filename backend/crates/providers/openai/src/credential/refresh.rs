@@ -23,7 +23,10 @@ use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
-use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
+use super::repository::{
+    CodexCredentialRepository, CredentialRepositoryError, RefreshSecretStateWrite,
+    RefreshSecretWrite,
+};
 use super::token_client::{RefreshFailure, RefreshUpstreamFailure, TokenPair, TokenRefresher};
 use super::types::{CodexOAuthSecret, parse_access_token_expiration};
 
@@ -506,23 +509,27 @@ impl CodexCredentialRefreshService {
                 .unwrap_or(SystemTime::UNIX_EPOCH),
         );
         let candidates = self.repository.list_refresh_candidates(query).await?;
-        let mut due = Vec::with_capacity(candidates.len());
+        let mut admitted = Vec::with_capacity(candidates.len());
         let mut failures = Vec::new();
         for loaded in candidates {
             // 按账号稳定错峰偏移收窄到本轮真正到期的账号，避免同批到期账号
             // 同一轮齐刷；提前 401 恢复态与命中 free 24h-26h 主动轮换窗口的账号直接放行
+            let early_revoked = is_early_revoked(&loaded.account);
             let expiry_due = loaded
                 .account
                 .access_token_expires_at()
                 .is_some_and(|expires_at| {
                     policy.is_refresh_due_staggered(loaded.account.id(), expires_at, now)
                 });
-            if !is_early_revoked(&loaded.account)
-                && !expiry_due
-                && !is_free_proactive_refresh_due(&loaded.account, now)
-            {
+            let trigger_rank = if early_revoked {
+                0_u8
+            } else if expiry_due {
+                1_u8
+            } else if is_free_proactive_refresh_due(&loaded.account, now) {
+                2_u8
+            } else {
                 continue;
-            }
+            };
             let account_id = loaded.account.id().to_string();
             match self.repository.decode_runtime_credential(&loaded) {
                 Ok(runtime)
@@ -534,16 +541,34 @@ impl CodexCredentialRefreshService {
                     let Some(secret) = runtime.authentication.oauth() else {
                         unreachable!("OAuth runtime authentication was checked above")
                     };
-                    due.push(DueCodexCredential {
-                        account: loaded.account,
-                        secret: secret.clone(),
-                    });
+                    admitted.push((
+                        trigger_rank,
+                        DueCodexCredential {
+                            account: loaded.account,
+                            secret: secret.clone(),
+                        },
+                    ));
                 }
                 Ok(_) | Err(_) => {
                     failures.push(CodexCredentialRefreshOutcome::Failed { account_id });
                 }
             }
         }
+        // SQL 使用 2×margin 宽窗口取超集，内存收窄后按真实触发档位重排，
+        // 避免仅命中主动轮换的 free 账号插队真实到期账号
+        admitted.sort_by_key(|(rank, due)| {
+            let sort_time = if *rank == 1 {
+                due.account
+                    .access_token_expires_at()
+                    .or_else(|| due.account.credential_observed_at())
+            } else {
+                due.account
+                    .credential_observed_at()
+                    .or_else(|| due.account.access_token_expires_at())
+            };
+            (*rank, sort_time, due.account.id().clone())
+        });
+        let due = admitted.into_iter().map(|(_, due)| due).collect();
         Ok((due, failures))
     }
 
@@ -567,6 +592,7 @@ impl CodexCredentialRefreshService {
         };
         let has_rotated_other_tokens =
             rotated_refresh_token.is_some() || rotated_id_token.is_some();
+        let previous_secret = due.secret.clone();
         let CodexOAuthSecret {
             access_token: current_access_token,
             refresh_token: current_refresh_token,
@@ -593,28 +619,57 @@ impl CodexCredentialRefreshService {
                 .as_ref()
                 .map(ExposeSecret::expose_secret),
         );
-        // 提前 401 阻塞恢复期间，上游若未返回新的有效 access_token，绝不能清除
-        // AccessTokenExpired 将已吊销 AT 放回流量，同时必须保留已轮换的单次 RT/ID token
-        if is_early_revoked(&due.account) && !rotated_new_access_token {
-            return self
-                .persist_unrotated_early_revoked_refresh(
-                    &due.account,
-                    secret,
-                    has_rotated_other_tokens,
-                    recovery_window_exhausted,
-                )
-                .await;
+        // 提前 401 阻塞恢复期间（包括在途推理新写入的并发 401），上游若未返回新的有效
+        // access_token，绝不能清除 AccessTokenExpired 将已吊销 AT 放回流量，同时必须保留
+        // 已轮换的单次 RT/ID token
+        if !rotated_new_access_token {
+            let revoked_account = if is_early_revoked(&due.account) {
+                Some(due.account.clone())
+            } else {
+                match self
+                    .repository
+                    .load_current_oauth_account_if_same_secret(&due.account, &previous_secret)
+                    .await
+                {
+                    Ok(current) if is_early_revoked(&current) => Some(current),
+                    Ok(_) => None,
+                    Err(CredentialRepositoryError::RevisionConflict(_)) => {
+                        return Ok(CodexCredentialRefreshOutcome::Stale {
+                            account_id: due.account.id().to_string(),
+                        });
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            if let Some(revoked_account) = revoked_account {
+                let window_exhausted = recovery_window_exhausted
+                    || refresh_recovery_window_exhausted(&revoked_account, SystemTime::now());
+                return self
+                    .persist_unrotated_early_revoked_refresh(
+                        &revoked_account,
+                        &previous_secret,
+                        secret,
+                        has_rotated_other_tokens,
+                        window_exhausted,
+                    )
+                    .await;
+            }
         }
         // 成功轮换清掉仅用于失败退避的 retry-not-before；正常预刷新窗口由
         // worker 结合当前 runtime policy 动态判断，不写入账号时间字段
         let next_refresh_at = None;
         let result = self
             .repository
-            .rotate_refreshed_oauth_secret(
+            .persist_refreshed_oauth_secret(
                 &due.account,
-                secret,
-                access_token_expires_at,
-                next_refresh_at,
+                RefreshSecretWrite {
+                    expected_secret: &previous_secret,
+                    next_secret: secret,
+                    access_token_expires_at,
+                    next_refresh_at,
+                    preserve_early_revocation: !rotated_new_access_token,
+                    account_state: RefreshSecretStateWrite::ClearReady,
+                },
             )
             .await;
         match result {
@@ -648,6 +703,7 @@ impl CodexCredentialRefreshService {
     async fn persist_unrotated_early_revoked_refresh(
         &self,
         account: &ProviderAccount,
+        previous_secret: &CodexOAuthSecret,
         secret: CodexOAuthSecret,
         has_rotated_other_tokens: bool,
         recovery_window_exhausted: bool,
@@ -661,16 +717,20 @@ impl CodexCredentialRefreshService {
             if has_rotated_other_tokens {
                 return match self
                     .repository
-                    .persist_partial_refresh_rotation(
+                    .persist_refreshed_oauth_secret(
                         account,
-                        secret,
-                        account.access_token_expires_at(),
-                        None,
-                        Some((
-                            CredentialState::Expired,
-                            AccountErrorReason::CredentialExpired,
-                            message,
-                        )),
+                        RefreshSecretWrite {
+                            expected_secret: previous_secret,
+                            next_secret: secret,
+                            access_token_expires_at: account.access_token_expires_at(),
+                            next_refresh_at: None,
+                            preserve_early_revocation: true,
+                            account_state: RefreshSecretStateWrite::Terminal(
+                                CredentialState::Expired,
+                                AccountErrorReason::CredentialExpired,
+                                message,
+                            ),
+                        },
                     )
                     .await
                 {
@@ -704,12 +764,16 @@ impl CodexCredentialRefreshService {
         )?;
         match self
             .repository
-            .persist_partial_refresh_rotation(
+            .persist_refreshed_oauth_secret(
                 account,
-                secret,
-                account.access_token_expires_at(),
-                Some(retry_at),
-                None,
+                RefreshSecretWrite {
+                    expected_secret: previous_secret,
+                    next_secret: secret,
+                    access_token_expires_at: account.access_token_expires_at(),
+                    next_refresh_at: Some(retry_at),
+                    preserve_early_revocation: true,
+                    account_state: RefreshSecretStateWrite::Preserve,
+                },
             )
             .await
         {
