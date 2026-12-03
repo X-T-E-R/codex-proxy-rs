@@ -70,11 +70,19 @@ restore['configRevision'] = settings['configRevision']
 api('/api/admin/settings/update', restore)
 checks.append('real Settings/PG save, seven retained Cyber/pool values, omitted fields, explicit off, and stale-revision 409')
 initial = api('/api/admin/priority-policy')
-assert initial['mode'] == 'default' and initial['autoOffOnQuotaReset'] is False
-command = {'expectedRevision':initial['revision'], 'mode':'enabled', 'autoOffOnQuotaReset':True}
+assert initial['mode'] == 'default' and initial['autoRule']['stopOnReset'] is False
+assert initial['autoRule']['stopAtUsedPercent'] is None and initial['autoRule']['autoEnable'] is None
+global_rule = {
+    'window': 'weekly',
+    'stopOnReset': True,
+    'stopAtUsedPercent': 85,
+    'autoEnable': {'targetMode': 'ultrafast', 'leadHours': 24, 'maxUsedPercent': 60},
+}
+command = {'expectedRevision': initial['revision'], 'mode': 'ultrafast', 'autoRule': global_rule}
 saved = api('/api/admin/priority-policy/update', command)
+assert saved['mode'] == 'ultrafast' and saved['autoRule'] == global_rule
 api('/api/admin/priority-policy/update', command, status=409)
-checks.append('global auto-off default saved with stale-revision 409')
+checks.append('global ultrafast and bidirectional auto-rule saved with stale-revision 409')
 try:
     # 仅在临时 Compose 库内写合成停用账号，不调用 Provider 或携带真实凭据
     sql("""
@@ -90,15 +98,16 @@ try:
     ) rows(id,transport,client_status,upstream_status,kind,attempts,code);
     """)
     account = api('/api/admin/accounts/priority-policy?accountId=acct_ci_policy')
-    assert account['autoOffOnQuotaReset'] is None and account['effectiveAutoOffOnQuotaReset'] is True
-    assert account['effectiveMode'] == 'enabled'
-    account = api('/api/admin/accounts/priority-policy/update', {'accountId':'acct_ci_policy',
-        'expectedRevision':account['revision'], 'mode':'disabled', 'autoOffOnQuotaReset':False})
-    assert account['effectiveMode'] == 'disabled' and account['effectiveAutoOffOnQuotaReset'] is False
-    account = api('/api/admin/accounts/priority-policy/update', {'accountId':'acct_ci_policy',
-        'expectedRevision':account['revision'], 'mode':'inherit', 'autoOffOnQuotaReset':None})
-    assert account['effectiveMode'] == 'enabled' and account['effectiveAutoOffOnQuotaReset'] is True
-    checks.append('account nullable inheritance, explicit off, and persisted re-inheritance')
+    assert account['autoRule'] is None and account['effectiveAutoRule'] == global_rule
+    assert account['effectiveMode'] == 'ultrafast'
+    account_off_rule = {'window': 'weekly', 'stopOnReset': False, 'stopAtUsedPercent': None, 'autoEnable': None}
+    account = api('/api/admin/accounts/priority-policy/update', {'accountId': 'acct_ci_policy',
+        'expectedRevision': account['revision'], 'mode': 'disabled', 'autoRule': account_off_rule})
+    assert account['effectiveMode'] == 'disabled' and account['effectiveAutoRule'] == account_off_rule
+    account = api('/api/admin/accounts/priority-policy/update', {'accountId': 'acct_ci_policy',
+        'expectedRevision': account['revision'], 'mode': 'inherit', 'autoRule': None})
+    assert account['effectiveMode'] == 'ultrafast' and account['effectiveAutoRule'] == global_rule
+    checks.append('account nullable auto-rule inheritance, explicit override, and persisted re-inheritance')
     quota = api('/api/admin/quota-policy')
     policy = {'primary':{'action':'off', 'thresholdPercent':95},
         'secondary':{'action':'stop', 'thresholdPercent':98},
@@ -137,8 +146,8 @@ try:
     checks.append('actual PostgreSQL-backed overload/503 sources, stream-200 error, exact lookup and detail')
 finally:
     sql("delete from model_requests where id in ('req_ci_stream','req_ci_infra','req_ci_server'); delete from provider_accounts where id='acct_ci_policy';")
-    api('/api/admin/priority-policy/update', {'expectedRevision':saved['revision'],
-        'mode':initial['mode'], 'autoOffOnQuotaReset':initial['autoOffOnQuotaReset']})
+    api('/api/admin/priority-policy/update', {'expectedRevision': saved['revision'],
+        'mode': initial['mode'], 'autoRule': initial['autoRule']})
     api('/api/auth/logout', {})
 receipt = {'source_commit':os.environ.get('GITHUB_SHA'), 'checks':checks,
            'data':'synthetic isolated Compose PostgreSQL; no provider request'}
