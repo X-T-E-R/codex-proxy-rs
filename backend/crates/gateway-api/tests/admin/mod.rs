@@ -116,6 +116,7 @@ pub(super) struct AdminTestFixture {
     pub provider_error: Arc<Mutex<Option<ProviderAdminError>>>,
     pub account: Arc<Mutex<Option<AccountPageItem>>>,
     pub account_usage: Arc<Mutex<Vec<AccountUsage>>>,
+    priority_policy: Arc<priority_policy::MemoryPriority>,
 }
 
 impl AdminTestFixture {
@@ -199,9 +200,11 @@ impl AdminTestFixture {
             plugin_ports.clone(),
             plugin_ports.clone(),
             plugin_ports.clone(),
-        )
-        .with_quota_policy(Arc::new(quota_policy::MemoryPolicy::default()))
-        .with_priority_policy(Arc::new(priority_policy::MemoryPriority::default()));
+        );
+        let priority_policy = Arc::new(priority_policy::MemoryPriority::default());
+        let stores = stores
+            .with_quota_policy(Arc::new(quota_policy::MemoryPolicy::default()))
+            .with_priority_policy(priority_policy.clone());
         let providers: Vec<Arc<dyn ProviderAdmin>> = vec![
             Arc::new(UnusedProvider::new("openai", Arc::clone(&provider_error))),
             Arc::new(UnusedProvider::new("xai", Arc::clone(&provider_error))),
@@ -253,6 +256,7 @@ impl AdminTestFixture {
             provider_error,
             account,
             account_usage,
+            priority_policy,
         }
     }
 

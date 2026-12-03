@@ -1,36 +1,47 @@
-import type { FastMode, GlobalPriorityPolicy } from '@/api'
-import { computed, shallowRef } from 'vue'
-import { getGlobalPriorityPolicy, updateGlobalPriorityPolicy } from '@/api'
+import type { PriorityAutoRuleForm } from '../components/priority/model'
+import type { FastMode, GlobalPriorityPolicy, PriorityAutoRule } from '@/api'
+import { computed, ref, shallowRef } from 'vue'
+import { clearGlobalPriorityAutoHolds, getGlobalPriorityPolicy, updateGlobalPriorityPolicy } from '@/api'
 import { ApiError } from '@/api/request'
 
 import { t } from '@/i18n'
 import { notification as ZNotification } from '@/utils/notification'
 import { errorMessage } from '@/utils/operation'
+import {
+  autoRuleFromForm,
+  priorityAutoRuleErrorKey,
+  priorityAutoRuleForm,
+  priorityAutoRulesEqual,
+} from '../components/priority/model'
 
 export function useGlobalPriorityPolicy() {
   const policy = shallowRef<GlobalPriorityPolicy>()
   const savedMode = shallowRef<FastMode>()
-  const savedAutoOff = shallowRef<boolean>()
+  const savedRule = shallowRef<PriorityAutoRule>()
   const mode = shallowRef<FastMode>('default')
-  const autoOffOnQuotaReset = shallowRef(false)
+  const form = ref<PriorityAutoRuleForm>(priorityAutoRuleForm())
   const loading = shallowRef(true)
   const saving = shallowRef(false)
+  const clearingHolds = shallowRef(false)
   const loadError = shallowRef('')
   const conflict = shallowRef(false)
   let loadSequence = 0
 
-  const dirty = computed(() => savedMode.value !== undefined
-    && (mode.value !== savedMode.value || autoOffOnQuotaReset.value !== savedAutoOff.value))
+  const validation = computed(() => priorityAutoRuleErrorKey(form.value))
+  const draftRule = computed(() => autoRuleFromForm(form.value))
+  const activeAutoHoldCount = computed(() => policy.value?.activeAutoHoldCount ?? 0)
+  const dirty = computed(() => savedMode.value !== undefined && savedRule.value !== undefined
+    && (mode.value !== savedMode.value || !priorityAutoRulesEqual(draftRule.value, savedRule.value)))
 
   // 统一以服务端返回值为准；保留草稿时只更新版本和已保存值
   function apply(next: GlobalPriorityPolicy, keepDraft = false) {
     const draftMode = keepDraft ? mode.value : next.mode
-    const draftAutoOff = keepDraft ? autoOffOnQuotaReset.value : next.autoOffOnQuotaReset
+    const nextForm = keepDraft ? form.value : priorityAutoRuleForm(next.autoRule)
     policy.value = next
     savedMode.value = next.mode
-    savedAutoOff.value = next.autoOffOnQuotaReset
+    savedRule.value = next.autoRule
     mode.value = draftMode
-    autoOffOnQuotaReset.value = draftAutoOff
+    form.value = nextForm
   }
 
   async function load(keepDraft = false) {
@@ -44,7 +55,6 @@ export function useGlobalPriorityPolicy() {
     catch (cause: unknown) {
       if (sequence !== loadSequence)
         return
-      // 已有读值时保留面板与草稿，只有首次加载失败才整卡报错
       if (policy.value)
         ZNotification.error({ message: errorMessage(cause, t('settings.priority.loadFailed')) })
       else
@@ -57,16 +67,16 @@ export function useGlobalPriorityPolicy() {
   }
 
   function reset() {
-    if (savedMode.value === undefined || savedAutoOff.value === undefined)
+    if (savedMode.value === undefined || !savedRule.value)
       return
     mode.value = savedMode.value
-    autoOffOnQuotaReset.value = savedAutoOff.value
+    form.value = priorityAutoRuleForm(savedRule.value)
     conflict.value = false
   }
 
   async function save() {
     const current = policy.value
-    if (!current || saving.value || !dirty.value)
+    if (!current || saving.value || !dirty.value || validation.value)
       return
     saving.value = true
     conflict.value = false
@@ -74,13 +84,12 @@ export function useGlobalPriorityPolicy() {
       const next = await updateGlobalPriorityPolicy({
         expectedRevision: current.revision,
         mode: mode.value,
-        autoOffOnQuotaReset: autoOffOnQuotaReset.value,
+        autoRule: draftRule.value,
       }, { silent: true })
       apply(next)
       ZNotification.success({ message: t('settings.priority.saved') })
     }
     catch (cause: unknown) {
-      // 版本冲突先读最新值并由管理员确认后重新保存，不自动覆盖他人修改
       if (cause instanceof ApiError && cause.status === 409) {
         conflict.value = true
         await load(true)
@@ -94,16 +103,39 @@ export function useGlobalPriorityPolicy() {
     }
   }
 
+  async function clearAllAutoHolds() {
+    if (clearingHolds.value || saving.value || activeAutoHoldCount.value === 0)
+      return
+    clearingHolds.value = true
+    try {
+      const result = await clearGlobalPriorityAutoHolds({ silent: true })
+      await load(dirty.value)
+      ZNotification.success({
+        message: t('settings.priority.clearedAutoHolds', { count: result.clearedCount }),
+      })
+    }
+    catch (cause: unknown) {
+      ZNotification.error({ message: errorMessage(cause) })
+    }
+    finally {
+      clearingHolds.value = false
+    }
+  }
+
   return {
     mode,
-    autoOffOnQuotaReset,
+    form,
     loading,
     saving,
+    clearingHolds,
     loadError,
     conflict,
     dirty,
+    validation,
+    activeAutoHoldCount,
     load,
     save,
     reset,
+    clearAllAutoHolds,
   }
 }

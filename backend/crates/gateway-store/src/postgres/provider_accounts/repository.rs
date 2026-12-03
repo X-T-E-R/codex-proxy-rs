@@ -894,6 +894,27 @@ pub(crate) async fn rotate_provider_account_in_transaction(
         id: update.account_id.clone(),
         kind: ConflictKind::StaleRevision,
     })?;
+    if replace_identity {
+        // 身份换绑后清除旧身份的快速模式检查点与自动暂停锁，防止跨账号误触发
+        sqlx::query(
+            "update codex_priority_accounts \
+                set checkpoint = null, \
+                    auto_hold = null, \
+                    auto_hold_reset_at = null, \
+                    auto_hold_at = null, \
+                    updated_at = clock_timestamp() \
+              where account_id = $1",
+        )
+        .bind(&update.account_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|source| {
+            postgres_unavailable(
+                "clear priority checkpoint after identity replacement",
+                source,
+            )
+        })?;
+    }
     Revision::new(to_u64(next)?)
 }
 

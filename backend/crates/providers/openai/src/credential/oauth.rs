@@ -31,7 +31,7 @@ use super::token_client::{
     AuthorizationCodeExchangeError, AuthorizationCodeExchanger, AuthorizationCodeGrant,
     OFFICIAL_CODEX_OAUTH_CLIENT_ID, OFFICIAL_CODEX_REDIRECT_URI,
 };
-use super::types::{parse_access_token_expiration, parse_chatgpt_jwt_claims};
+use super::types::{CodexOAuthMetadata, parse_access_token_expiration, parse_chatgpt_jwt_claims};
 use crate::transport::profile::CodexWireProfileState;
 
 const AUTHORIZATION_ENDPOINT: &str = "https://auth.openai.com/oauth/authorize";
@@ -538,10 +538,27 @@ impl CodexOAuthAdminService {
         let mutation = pending.mutation.clone();
         let access_token_expires_at =
             parse_access_token_expiration(secret.access_token.expose_secret());
-        let metadata = parse_chatgpt_jwt_claims(id_token.expose_secret())
+        let id_metadata = parse_chatgpt_jwt_claims(id_token.expose_secret())
             .map_err(|_| CodexOAuthAdminError::TokenRejected)?;
+        let access_metadata =
+            parse_chatgpt_jwt_claims(secret.access_token.expose_secret()).unwrap_or_default();
+        let metadata = CodexOAuthMetadata {
+            email: id_metadata.email.or(access_metadata.email),
+            chatgpt_plan_type: id_metadata
+                .chatgpt_plan_type
+                .or(access_metadata.chatgpt_plan_type),
+            chatgpt_user_id: id_metadata
+                .chatgpt_user_id
+                .or(access_metadata.chatgpt_user_id),
+            chatgpt_account_id: id_metadata
+                .chatgpt_account_id
+                .or(access_metadata.chatgpt_account_id),
+        };
         secret.id_token = Some(id_token);
         let credential = if let Some(current) = current {
+            if reauthorization_identity_mismatches(&current.account, &metadata) {
+                return Err(CodexOAuthAdminError::Conflict);
+            }
             CompletedCodexOAuthCredential::Reauthorize(Box::new(
                 self.credentials
                     .prepare_refreshed_oauth_rotation(
@@ -865,6 +882,35 @@ pub(crate) fn oauth_owner_ref(owner: &AuthorizationOwner) -> String {
         AuthorizationOwner::System => digest.update(b"system"),
     }
     URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+fn reauthorization_identity_mismatches(
+    current: &gateway_core::account::ProviderAccount,
+    metadata: &CodexOAuthMetadata,
+) -> bool {
+    let expected_user = current
+        .upstream_user_id()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let actual_user = metadata
+        .chatgpt_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let expected_account = current
+        .upstream_account_id()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let actual_account = metadata
+        .chatgpt_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    // 原地重新授权必须同时核验已绑定的 user 与 workspace 标识，缺任一字段不得视为同身份
+    expected_user.is_none()
+        || expected_account.is_none()
+        || expected_user != actual_user
+        || expected_account != actual_account
 }
 
 fn pending_mutation_matches(pending: &CodexPendingAuthorization) -> bool {

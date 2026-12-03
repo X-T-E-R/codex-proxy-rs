@@ -528,3 +528,126 @@ async fn first_exchange_permits_missing_identity_claims_but_requires_a_parseable
         .expect_err("official local payload parsing rejects malformed id tokens");
     assert_eq!(error, CodexOAuthAdminError::TokenRejected);
 }
+
+#[tokio::test]
+async fn in_place_reauthorization_rejects_mismatched_upstream_identity_and_accepts_same_identity() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let profile_info = account_profile("chatgpt-reauth-origin");
+    let expected_user = profile_info.chatgpt_user_id.clone();
+    let expected_workspace = profile_info.chatgpt_account_id.clone();
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: "acct_reauth_guard".to_owned(),
+            name: "reauth guard".to_owned(),
+            secret: secret("reauth-guard-access"),
+            verified_account: profile_info,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let account_id = ProviderAccountId::new("acct_reauth_guard").expect("account id");
+
+    // 换绑成其他用户时必须拒绝原地覆盖
+    for mismatched_payload in [
+        serde_json::json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_user_id": "other-user",
+                "chatgpt_account_id": expected_workspace,
+            }
+        }),
+        serde_json::json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_user_id": expected_user,
+                "chatgpt_account_id": "other-workspace",
+            }
+        }),
+        serde_json::json!({
+            "https://api.openai.com/profile": { "email": "missing-auth@example.com" }
+        }),
+    ] {
+        let pending_store = Arc::new(PendingStore::default());
+        let service = CodexOAuthAdminService::new(
+            pending_store,
+            Arc::new(Exchanger {
+                id_token: id_token(mismatched_payload),
+            }),
+            store.clone(),
+            CodexCredentialAdmin,
+            profile(),
+        );
+        let started = service
+            .start_authorization(StartCodexOAuthAuthorization {
+                mutation: reauthorization_mutation(account_id.clone(), "reauth-mismatch"),
+            })
+            .await
+            .expect("start reauthorization");
+        let outer = Url::parse(&started.authorization_url).expect("outer url");
+        let inner = outer
+            .query_pairs()
+            .find_map(|(key, value)| (key == "authorize_url").then(|| value.into_owned()))
+            .and_then(|value| Url::parse(&value).ok())
+            .expect("inner url");
+        let state = inner
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .expect("state");
+        let error = service
+            .complete_authorization(CompleteCodexOAuthAuthorization {
+                owner_ref: "test-owner".to_owned(),
+                flow_id: started.flow_id,
+                callback_url: SecretString::from(format!(
+                    "http://127.0.0.1:1455/auth/callback?code=code&state={state}"
+                )),
+            })
+            .await
+            .expect_err("mismatched identity must be rejected");
+        assert_eq!(error, CodexOAuthAdminError::Conflict);
+    }
+
+    // 同一上游 user/workspace 允许原地重新授权
+    let pending_store = Arc::new(PendingStore::default());
+    let service = CodexOAuthAdminService::new(
+        pending_store,
+        Arc::new(Exchanger {
+            id_token: id_token(serde_json::json!({
+                "https://api.openai.com/auth": {
+                    "chatgpt_user_id": expected_user,
+                    "chatgpt_account_id": expected_workspace,
+                }
+            })),
+        }),
+        store,
+        CodexCredentialAdmin,
+        profile(),
+    );
+    let started = service
+        .start_authorization(StartCodexOAuthAuthorization {
+            mutation: reauthorization_mutation(account_id, "reauth-same"),
+        })
+        .await
+        .expect("start reauthorization");
+    let outer = Url::parse(&started.authorization_url).expect("outer url");
+    let inner = outer
+        .query_pairs()
+        .find_map(|(key, value)| (key == "authorize_url").then(|| value.into_owned()))
+        .and_then(|value| Url::parse(&value).ok())
+        .expect("inner url");
+    let state = inner
+        .query_pairs()
+        .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+        .expect("state");
+    let completed = service
+        .complete_authorization(CompleteCodexOAuthAuthorization {
+            owner_ref: "test-owner".to_owned(),
+            flow_id: started.flow_id,
+            callback_url: SecretString::from(format!(
+                "http://127.0.0.1:1455/auth/callback?code=code&state={state}"
+            )),
+        })
+        .await
+        .expect("same identity reauthorization succeeds");
+    assert!(matches!(
+        completed.credential,
+        CompletedCodexOAuthCredential::Reauthorize(_)
+    ));
+}

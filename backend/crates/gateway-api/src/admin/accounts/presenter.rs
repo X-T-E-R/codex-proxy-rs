@@ -72,6 +72,7 @@ pub(super) fn account_view(
         projection,
         usage,
         quota,
+        priority_summary,
     } = item;
     let status = projection.status.as_str().to_owned();
     let cooldown = projection.cooldown;
@@ -139,6 +140,7 @@ pub(super) fn account_view(
         updated_at_display: time.datetime(&account.updated_at),
         quota,
         usage,
+        priority_summary,
         disabled_optional_features: account.feature_opt_outs.tokens(),
     }
 }

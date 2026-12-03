@@ -208,6 +208,7 @@ fn account_page_item(
             total_slots: None,
         },
         projection: resolve_account_status(&facts, now.into()),
+        priority_summary: None,
     }
 }
 

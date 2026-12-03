@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct AccountPolicy {
     mode: Mutex<AccountPriorityMode>,
     calls: AtomicUsize,
+    observations: Mutex<Vec<PriorityQuotaObservation>>,
+    observed_notify: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -19,9 +21,12 @@ impl PriorityPolicyStore for AccountPolicy {
         &self,
         _: u64,
         _: FastMode,
-        _: bool,
+        _: PriorityAutoRule,
         _: &str,
     ) -> Result<GlobalPriorityPolicy, PriorityPolicyError> {
+        Err(PriorityPolicyError::Unavailable)
+    }
+    async fn clear_auto_holds(&self, _: &str) -> Result<ClearAutoHoldsResult, PriorityPolicyError> {
         Err(PriorityPolicyError::Unavailable)
     }
     async fn account(&self, _: &str) -> Result<AccountPriorityPolicy, PriorityPolicyError> {
@@ -32,7 +37,14 @@ impl PriorityPolicyStore for AccountPolicy {
         _: &str,
         _: u64,
         _: AccountPriorityMode,
-        _: Option<bool>,
+        _: Option<PriorityAutoRule>,
+        _: &str,
+    ) -> Result<AccountPriorityPolicy, PriorityPolicyError> {
+        Err(PriorityPolicyError::Unavailable)
+    }
+    async fn clear_account_auto_hold(
+        &self,
+        _: &str,
         _: &str,
     ) -> Result<AccountPriorityPolicy, PriorityPolicyError> {
         Err(PriorityPolicyError::Unavailable)
@@ -40,13 +52,28 @@ impl PriorityPolicyStore for AccountPolicy {
     async fn resolve(&self, id: &str, group: FastMode) -> Result<FastMode, PriorityPolicyError> {
         assert_eq!(id, "acct_provider_contract");
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.mode.lock().unwrap().resolve(FastMode::Enabled, group))
+        let global = GlobalPriorityPolicy {
+            revision: 1,
+            mode: FastMode::Enabled,
+            auto_rule: PriorityAutoRule::default(),
+            active_auto_hold_count: 0,
+        };
+        Ok(resolve_effective_mode(
+            chrono::Utc::now(),
+            group,
+            &global,
+            *self.mode.lock().unwrap(),
+            &global.auto_rule,
+            &PriorityRuntimeState::default(),
+        ))
     }
     async fn observe(
         &self,
         _: &str,
-        _: PriorityQuotaObservation,
+        observation: PriorityQuotaObservation,
     ) -> Result<(), PriorityPolicyError> {
+        self.observations.lock().unwrap().push(observation);
+        self.observed_notify.notify_waiters();
         Ok(())
     }
 }
@@ -135,6 +162,8 @@ async fn account_override_reaches_http_and_websocket_with_group_cap_and_explicit
             let policy = Arc::new(AccountPolicy {
                 mode: Mutex::new(account),
                 calls: AtomicUsize::new(0),
+                observations: Mutex::new(Vec::new()),
+                observed_notify: tokio::sync::Notify::new(),
             });
             let (base_url, http_server, ws_server) = if websocket {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -206,6 +235,8 @@ async fn same_request_reuses_account_tier_after_auto_off_but_next_request_observ
     let policy = Arc::new(AccountPolicy {
         mode: Mutex::new(AccountPriorityMode::Enabled),
         calls: AtomicUsize::new(0),
+        observations: Mutex::new(Vec::new()),
+        observed_notify: tokio::sync::Notify::new(),
     });
     let (provider, _catalog_server) = priority_provider(&store, server.uri(), &policy).await;
     let frozen = context_with_fast_policy(
@@ -280,6 +311,8 @@ async fn api_key_account_keeps_native_group_tier_without_querying_oauth_priority
     let policy = Arc::new(AccountPolicy {
         mode: Mutex::new(AccountPriorityMode::Enabled),
         calls: AtomicUsize::new(0),
+        observations: Mutex::new(Vec::new()),
+        observed_notify: tokio::sync::Notify::new(),
     });
     let (provider, _catalog_server) = priority_provider(&store, server.uri(), &policy).await;
     let mut stream = provider
@@ -303,4 +336,189 @@ async fn api_key_account_keeps_native_group_tier_without_querying_oauth_priority
         .expect("POST /responses");
     assert_eq!(captured_request_body(post)["service_tier"], "default");
     assert_eq!(policy.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn passive_headers_only_emit_genuinely_observed_windows_with_owner_key() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let policy = Arc::new(AccountPolicy {
+        mode: Mutex::new(AccountPriorityMode::Inherit),
+        calls: AtomicUsize::new(0),
+        observations: Mutex::new(Vec::new()),
+        observed_notify: tokio::sync::Notify::new(),
+    });
+    let server = MockServer::start().await;
+    let future_5h = (chrono::Utc::now() + chrono::Duration::hours(4)).timestamp();
+    let future_7d = (chrono::Utc::now() + chrono::Duration::days(6)).timestamp();
+
+    // 第一次响应同时返回 5h 与 weekly 窗口
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-codex-primary-used-percent", "12")
+                .insert_header("x-codex-primary-window-minutes", "300")
+                .insert_header("x-codex-primary-reset-at", future_5h.to_string())
+                .insert_header("x-codex-secondary-used-percent", "35")
+                .insert_header("x-codex-secondary-window-minutes", "10080")
+                .insert_header("x-codex-secondary-reset-at", future_7d.to_string())
+                .set_body_raw(format!("data: {}\n\n", completed()), "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    // 第二次响应仅返回 5h 窗口（缺失周窗口）：绝不能把旧周窗口或 5h 当成新周窗口上报
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-codex-primary-used-percent", "18")
+                .insert_header("x-codex-primary-window-minutes", "300")
+                .insert_header("x-codex-primary-reset-at", future_5h.to_string())
+                .set_body_raw(format!("data: {}\n\n", completed()), "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let (provider, _catalog_server) = priority_provider(&store, server.uri(), &policy).await;
+    for (index, req_id) in ["req_passive_1", "req_passive_2"].into_iter().enumerate() {
+        let notified = policy.observed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut stream = provider
+            .clone()
+            .execute(
+                request(false, None),
+                context_with_fast_policy(req_id, CancellationToken::new(), FastMode::Default),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        // 被动快速模式观测在有界后台任务落库，用确定性 Notify 等待本条完成
+        if policy.observations.lock().unwrap().len() <= index {
+            tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+                .await
+                .expect("background passive priority observation");
+        }
+    }
+
+    let observations = policy.observations.lock().unwrap().clone();
+    assert_eq!(observations.len(), 2);
+    assert!(
+        observations[0]
+            .owner_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("acct_provider_contract:") && !key.ends_with(":-"))
+    );
+    assert_eq!(observations[0].windows.len(), 2);
+    assert!(
+        observations[0]
+            .windows
+            .iter()
+            .any(|window| window.window == PriorityAutoWindow::Weekly)
+    );
+    assert!(
+        observations[0]
+            .windows
+            .iter()
+            .any(|window| window.window == PriorityAutoWindow::Primary5h)
+    );
+
+    // 第二次观测仅包含 5h，不含 weekly
+    assert_eq!(observations[1].windows.len(), 1);
+    assert_eq!(
+        observations[1].windows[0].window,
+        PriorityAutoWindow::Primary5h
+    );
+    assert!((observations[1].windows[0].used_percent - 18.0).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn named_bucket_update_does_not_advance_earlier_core_weekly_timestamp() {
+    use gateway_protocol::openai::events::{parse_rate_limit_headers, parse_rate_limits_event};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let account = store.account("acct_provider_contract").unwrap();
+    let policy = Arc::new(AccountPolicy {
+        mode: Mutex::new(AccountPriorityMode::Inherit),
+        calls: AtomicUsize::new(0),
+        observations: Mutex::new(Vec::new()),
+        observed_notify: tokio::sync::Notify::new(),
+    });
+    let quota = CodexCredentialQuotaService::new(
+        store.repository(),
+        CodexWireProfileState::new(CodexWireProfile::default()),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        OFFICIAL_CODEX_BASE_URL.to_owned(),
+        Arc::new(crate::support::MemoryCooldownPort::new()),
+        Arc::new(crate::support::TestLeaseCoordinator::default()),
+        crate::support::runtime_policy(),
+    )
+    .with_priority_policy(Some(policy.clone()));
+
+    let future_7d = (chrono::Utc::now() + chrono::Duration::days(6)).timestamp();
+    let t1 = SystemTime::now() - std::time::Duration::from_secs(60);
+    let t2 = SystemTime::now();
+
+    // 较早时刻 t1 收到全账号核心周窗口（30%），较晚时刻 t2 收到独立具名桶更新
+    let core_headers = parse_rate_limit_headers(&[
+        ("x-codex-secondary-used-percent".to_owned(), "30".to_owned()),
+        (
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        ),
+        (
+            "x-codex-secondary-reset-at".to_owned(),
+            future_7d.to_string(),
+        ),
+    ])
+    .expect("core rate limit headers");
+    let named_event = parse_rate_limits_event(&json!({
+        "type": "codex.rate_limits",
+        "limit_id": "codex_bengalfox",
+        "limit_name": "GPT-5.3-Codex-Spark",
+        "rate_limits": {
+            "primary": {
+                "used_percent": 15,
+                "window_minutes": 300,
+                "reset_at": future_7d
+            }
+        }
+    }))
+    .expect("named bucket rate limit event");
+
+    let notified = policy.observed_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    quota
+        .synchronize_passive_rate_limits_with_timestamps(
+            &account,
+            &[(t1, core_headers), (t2, named_event)],
+        )
+        .await
+        .unwrap();
+    if policy.observations.lock().unwrap().is_empty() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("background passive priority observation");
+    }
+
+    let observations = policy.observations.lock().unwrap().clone();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(
+        observations[0].observed_at,
+        chrono::DateTime::<chrono::Utc>::from(t1),
+        "later named-bucket event must not advance earlier core weekly timestamp"
+    );
+    assert_eq!(observations[0].windows.len(), 1);
+    assert_eq!(
+        observations[0].windows[0].window,
+        PriorityAutoWindow::Weekly
+    );
+    assert!((observations[0].windows[0].used_percent - 30.0).abs() < f64::EPSILON);
 }

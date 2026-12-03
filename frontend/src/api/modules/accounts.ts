@@ -1,5 +1,6 @@
 import type { RequestOptions } from '../request'
 import type { AccountGroupRef } from './groups'
+import type { AccountPrioritySummary } from './priority'
 import request from '../request'
 
 export type AccountStatus
@@ -165,6 +166,7 @@ export interface Account {
   updatedAtDisplay: string
   quota: AccountQuota
   usage: AccountUsage
+  prioritySummary?: AccountPrioritySummary | null
   groups: AccountGroupRef[]
   disabledOptionalFeatures?: string[]
 }

@@ -1,26 +1,61 @@
 <script setup lang="ts">
-import { ZButton, ZCard, ZEmpty, ZIconButton, ZPopover, ZSegmented, ZSkeleton, ZSwitch } from '@codex-proxy/ui'
+import { ZButton, ZCard, ZEmpty, ZIconButton, ZPopover, ZSegmented, ZSkeleton } from '@codex-proxy/ui'
 
-import { CircleAlert, Save, TriangleAlert, Undo2 } from '@lucide/vue'
+import { CircleAlert, RotateCcw, Save, TriangleAlert, Undo2 } from '@lucide/vue'
 
 import { computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useGlobalPriorityPolicy } from '../composables/useGlobalPriorityPolicy'
+import { maxLeadHoursForWindow } from './priority/model'
+import PriorityAutoRuleFields from './priority/PriorityAutoRuleFields.vue'
 
 const { t } = useI18n({ useScope: 'global' })
 
-const { mode, autoOffOnQuotaReset, loading, saving, loadError, conflict, dirty, load, save, reset } = useGlobalPriorityPolicy()
+const {
+  mode,
+  form,
+  loading,
+  saving,
+  clearingHolds,
+  loadError,
+  conflict,
+  dirty,
+  validation,
+  activeAutoHoldCount,
+  load,
+  save,
+  reset,
+  clearAllAutoHolds,
+} = useGlobalPriorityPolicy()
 
 const modeOptions = computed(() => [
-  { label: t('common.values.default'), value: 'default' },
-  { label: t('common.status.enabled'), value: 'enabled' },
-  { label: t('common.status.disabled'), value: 'disabled' },
+  { label: t('common.values.default'), value: 'default' as const },
+  { label: t('settings.priority.modes.fast'), value: 'enabled' as const },
+  { label: t('settings.priority.modes.ultrafast'), value: 'ultrafast' as const },
+  { label: t('common.status.disabled'), value: 'disabled' as const },
 ])
+
 const modeHelp = computed(() => {
   switch (mode.value) {
     case 'enabled': return t('settings.priority.modeHelp.enabled')
+    case 'ultrafast': return t('settings.priority.modeHelp.ultrafast')
     case 'disabled': return t('settings.priority.modeHelp.disabled')
     default: return t('settings.priority.modeHelp.default')
+  }
+})
+
+const validationText = computed(() => {
+  switch (validation.value) {
+    case 'lead_hours':
+      return t('settings.priority.validation.leadHours', { max: maxLeadHoursForWindow(form.value.window) })
+    case 'max_used_percent':
+      return t('settings.priority.validation.maxUsedPercent')
+    case 'stop_at_used_percent':
+      return t('settings.priority.validation.stopAtUsedPercent')
+    case 'threshold_order':
+      return t('settings.priority.validation.thresholdOrder')
+    default:
+      return ''
   }
 })
 
@@ -56,7 +91,7 @@ onMounted(() => {
 
     <div v-if="loading" class="grid max-w-6xl gap-3" role="status" aria-busy="true">
       <span class="sr-only">{{ t('common.status.loading') }}</span>
-      <ZSkeleton class="h-cp-control w-72 max-w-full" />
+      <ZSkeleton class="h-cp-control w-88 max-w-full" />
       <ZSkeleton shape="text" class="w-64 max-w-full opacity-70" />
     </div>
 
@@ -75,12 +110,12 @@ onMounted(() => {
       </template>
     </ZEmpty>
 
-    <div v-else class="grid max-w-6xl gap-3">
+    <div v-else class="grid max-w-6xl gap-4">
       <div class="flex flex-wrap items-start justify-between gap-4">
-        <div class="grid min-w-0 gap-3">
+        <div class="grid min-w-0 gap-2">
           <ZSegmented
             v-model="mode"
-            class="w-72 max-w-full"
+            class="w-96 max-w-full"
             :aria-label="t('settings.priority.title')"
             :options="modeOptions"
             :disabled="saving"
@@ -88,14 +123,6 @@ onMounted(() => {
           <p class="m-0 text-cp-sm text-cp-text-secondary">
             {{ modeHelp }}
           </p>
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <ZSwitch
-              v-model="autoOffOnQuotaReset"
-              :label="t('settings.priority.autoOff')"
-              :disabled="saving"
-            />
-            <span class="text-cp-xs text-cp-text-tertiary">{{ t('settings.priority.autoOffHint') }}</span>
-          </div>
         </div>
         <div class="flex items-center gap-2">
           <span v-if="dirty" class="size-1.5 shrink-0 rounded-full bg-cp-warning" aria-hidden="true" />
@@ -108,7 +135,7 @@ onMounted(() => {
           >
             <Undo2 class="size-4" />
           </ZIconButton>
-          <ZButton type="primary" :loading="saving" :disabled="saving || !dirty" @click="save">
+          <ZButton type="primary" :loading="saving" :disabled="saving || !dirty || !!validation" @click="save">
             <template #icon>
               <Save class="size-4" />
             </template>
@@ -116,6 +143,43 @@ onMounted(() => {
           </ZButton>
         </div>
       </div>
+
+      <div
+        v-if="activeAutoHoldCount > 0"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-cp-lg bg-cp-warning-container px-3.5 py-2.5"
+        role="status"
+      >
+        <span class="text-cp-sm font-emphasis text-cp-warning-on-container">
+          {{ t('settings.priority.activeAutoHolds', { count: activeAutoHoldCount }) }}
+        </span>
+        <ZButton
+          size="small"
+          :loading="clearingHolds"
+          :disabled="saving || clearingHolds"
+          @click="clearAllAutoHolds"
+        >
+          <template #icon>
+            <RotateCcw class="size-3.5" />
+          </template>
+          {{ t('settings.priority.clearAllAutoHolds') }}
+        </ZButton>
+      </div>
+
+      <div class="grid gap-2">
+        <div class="flex items-baseline justify-between gap-2">
+          <span class="text-cp-sm font-heavy text-cp-text">
+            {{ t('settings.priority.autoRule.title') }}
+          </span>
+          <span class="text-cp-xs text-cp-text-tertiary">
+            {{ t('settings.priority.autoRule.globalHint') }}
+          </span>
+        </div>
+        <PriorityAutoRuleFields v-model="form" :disabled="saving" />
+      </div>
+
+      <p v-if="validationText" class="m-0 text-cp-sm text-cp-error-text" role="alert">
+        {{ validationText }}
+      </p>
       <p v-if="conflict" role="status" class="m-0 text-cp-sm font-emphasis text-cp-warning">
         {{ t('settings.priority.conflict') }}
       </p>

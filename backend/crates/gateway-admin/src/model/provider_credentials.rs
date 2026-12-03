@@ -1254,6 +1254,8 @@ pub struct AccountDirectoryItem {
     pub projection: gateway_core::account::AccountStatusProjection,
     pub usage: Option<super::accounts::AccountUsage>,
     pub quota: ProviderQuota,
+    pub priority_summary:
+        Option<gateway_core::provider_ports::priority_policy::AccountPrioritySummary>,
 }
 
 /// 统一账号目录页

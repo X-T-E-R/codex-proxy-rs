@@ -22,16 +22,33 @@ impl CodexCredentialQuotaService {
         account: &ProviderAccount,
         rate_limits: &[ParsedRateLimits],
     ) -> Result<bool, CodexCredentialQuotaError> {
+        let now = SystemTime::now();
+        let timestamped: Vec<(SystemTime, ParsedRateLimits)> = rate_limits
+            .iter()
+            .cloned()
+            .map(|item| (now, item))
+            .collect();
+        self.synchronize_passive_rate_limits_with_timestamps(account, &timestamped)
+            .await
+    }
+
+    /// 按各条限流观察各自的采集时刻落库，防止后续具名桶事件抬高更早的核心窗口时间戳
+    pub async fn synchronize_passive_rate_limits_with_timestamps(
+        &self,
+        account: &ProviderAccount,
+        rate_limits: &[(SystemTime, ParsedRateLimits)],
+    ) -> Result<bool, CodexCredentialQuotaError> {
         if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH
             || rate_limits.is_empty()
         {
             return Ok(false);
         }
-        let has_quota_facts = rate_limits.iter().any(|observation| {
+        let observed_at = rate_limits.iter().rev().find_map(|(ts, observation)| {
             observation
                 .limits
                 .values()
                 .any(|details| passive_rate_limit_snapshot(details).is_some())
+                .then_some(*ts)
         });
         let existing = self
             .store
@@ -50,7 +67,7 @@ impl CodexCredentialQuotaService {
         let observed_plan = rate_limits
             .iter()
             .rev()
-            .filter_map(|observation| {
+            .filter_map(|(_, observation)| {
                 observation.plan_type.as_deref().filter(|plan| {
                     !plan.trim().is_empty() && !plan.trim().eq_ignore_ascii_case("unknown")
                 })
@@ -59,25 +76,25 @@ impl CodexCredentialQuotaService {
         let plan_type = observed_account_plan(account.plan_type(), observed_plan);
         // 套餐、credits 等元数据可以更新，但没有额度窗口事实时必须保留旧观察时刻，
         // 也不能借旧快照重新推导 quota state
-        if !has_quota_facts {
+        let Some(observed_at) = observed_at else {
             let Some(state) = existing_state else {
                 return Ok(false);
             };
+            let (quota, _) = merge_passive_quota(existing, rate_limits);
             let outcome = self
                 .store
                 .compare_and_swap_quota(QuotaObservation {
                     plan_type,
                     account_id: account.id().clone(),
                     expected_revision: account.revision(),
-                    quota: OpaqueProviderData::new(merge_passive_quota(existing, rate_limits)),
+                    quota: OpaqueProviderData::new(quota),
                     observed_at: SystemTime::now(),
                     state,
                 })
                 .await?;
             return Ok(outcome != QuotaWriteOutcome::Conflict);
-        }
-        let quota = merge_passive_quota(existing, rate_limits);
-        let observed_at = SystemTime::now();
+        };
+        let (quota, _) = merge_passive_quota(existing, rate_limits);
         let snapshot = parse_account_quota_snapshot(
             account.id().clone(),
             account.revision(),
@@ -101,17 +118,29 @@ impl CodexCredentialQuotaService {
             return Ok(false);
         }
         self.scheduling.observe(&snapshot);
-        self.observe_priority(&snapshot).await;
+        // 仅用本次响应中实际更新核心全账号桶的那条观察时刻上报检查点，绝不借其他具名桶的晚到时刻覆盖
+        let (fresh_quota, core_observed_at) = merge_passive_quota(Map::new(), rate_limits);
+        if let Some(core_observed_at) = core_observed_at
+            && let Ok(fresh_snapshot) = parse_account_quota_snapshot(
+                account.id().clone(),
+                account.revision(),
+                core_observed_at,
+                &Value::Object(fresh_quota),
+            )
+        {
+            self.enqueue_passive_priority_observation(account, &fresh_snapshot);
+        }
         Ok(true)
     }
 }
 
 fn merge_passive_quota(
     mut quota: Map<String, Value>,
-    observations: &[ParsedRateLimits],
-) -> Map<String, Value> {
+    observations: &[(SystemTime, ParsedRateLimits)],
+) -> (Map<String, Value>, Option<SystemTime>) {
     let mut snapshots = RateLimitSnapshotsByLimitId::take_from_document(&mut quota);
-    for rate_limits in observations {
+    let mut core_observed_at = None;
+    for (observed_at, rate_limits) in observations {
         let default_is_named_alias = default_limit_is_named_alias(rate_limits);
         let mut resolved_limit_ids = BTreeMap::new();
         for (wire_limit_id, details) in &rate_limits.limits {
@@ -127,6 +156,10 @@ fn merge_passive_quota(
                 continue;
             };
             snapshots.upsert(&limit_id, details, rate_limit);
+            if limit_id.trim().eq_ignore_ascii_case(DEFAULT_CODEX_LIMIT_ID) {
+                core_observed_at = (details.primary.is_some() || details.secondary.is_some())
+                    .then_some(*observed_at);
+            }
             resolved_limit_ids.insert(wire_limit_id.as_str(), limit_id);
         }
 
@@ -146,7 +179,7 @@ fn merge_passive_quota(
         merge_passive_metadata(&mut quota, rate_limits);
     }
     snapshots.write_to_document(&mut quota);
-    quota
+    (quota, core_observed_at)
 }
 
 fn merge_passive_metadata(quota: &mut Map<String, Value>, rate_limits: &ParsedRateLimits) {

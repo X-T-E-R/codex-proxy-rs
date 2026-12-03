@@ -542,6 +542,7 @@ mod provider {
                 feature_opt_outs: Default::default(),
             },
             projection: resolve_account_status(&facts, SystemTime::now()),
+            priority_summary: None,
         }
     }
 }

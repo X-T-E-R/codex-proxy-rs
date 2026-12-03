@@ -41,21 +41,29 @@ pub(super) struct OpenAiResponseObservationState {
 }
 
 pub(super) struct OpenAiPassiveQuotaObservation {
-    rate_limits: Vec<ParsedRateLimits>,
+    rate_limits: Vec<(SystemTime, ParsedRateLimits)>,
 }
 
 impl OpenAiPassiveQuotaObservation {
     pub(super) fn new(headers: Vec<(String, String)>) -> Self {
+        let observed_at = SystemTime::now();
         Self {
-            rate_limits: parse_rate_limit_headers(&headers).into_iter().collect(),
+            rate_limits: parse_rate_limit_headers(&headers)
+                .into_iter()
+                .map(|item| (observed_at, item))
+                .collect(),
         }
     }
 
     pub(super) fn observe(&mut self, updates: &[ParsedRateLimits]) {
-        self.rate_limits.extend_from_slice(updates);
+        if !updates.is_empty() {
+            let observed_at = SystemTime::now();
+            self.rate_limits
+                .extend(updates.iter().cloned().map(|item| (observed_at, item)));
+        }
     }
 
-    pub(super) fn rate_limits(&self) -> &[ParsedRateLimits] {
+    pub(super) fn rate_limits(&self) -> &[(SystemTime, ParsedRateLimits)] {
         &self.rate_limits
     }
 }
@@ -585,13 +593,13 @@ pub(super) fn terminal_response_is_incomplete(events: &[ProviderEvent]) -> bool 
 pub(super) async fn synchronize_passive_quota(
     quota: &CodexCredentialQuotaService,
     account: &ProviderAccount,
-    rate_limits: &[ParsedRateLimits],
+    rate_limits: &[(SystemTime, ParsedRateLimits)],
 ) {
     if rate_limits.is_empty() {
         return;
     }
     if let Err(error) = quota
-        .synchronize_passive_rate_limits(account, rate_limits)
+        .synchronize_passive_rate_limits_with_timestamps(account, rate_limits)
         .await
     {
         tracing::warn!(
@@ -610,7 +618,8 @@ pub(super) async fn synchronize_passive_quota_headers(
     let Some(rate_limits) = parse_rate_limit_headers(headers) else {
         return;
     };
-    synchronize_passive_quota(quota, account, std::slice::from_ref(&rate_limits)).await;
+    let timestamped = [(SystemTime::now(), rate_limits)];
+    synchronize_passive_quota(quota, account, &timestamped).await;
 }
 
 pub(super) const fn actual_transport_name(transport: CodexBackendTransport) -> &'static str {

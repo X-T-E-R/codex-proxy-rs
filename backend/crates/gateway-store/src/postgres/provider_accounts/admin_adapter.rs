@@ -308,13 +308,13 @@ impl AccountStore for PgAdminAccountStore {
         let item_ids = page
             .accounts
             .iter()
-            .map(|account| account.id.clone())
+            .map(|(account, _)| account.id.clone())
             .collect::<Vec<_>>();
         let mut groups_by_account = self.account_groups_by_account(&item_ids).await?;
         let items = page
             .accounts
             .into_iter()
-            .map(|summary| {
+            .map(|(summary, priority_summary)| {
                 let account_id = summary.id.clone();
                 let projection = account_status_projection(
                     &summary,
@@ -331,6 +331,7 @@ impl AccountStore for PgAdminAccountStore {
                     ),
                     account,
                     projection,
+                    priority_summary,
                 })
             })
             .collect::<AdminStoreResult<Vec<_>>>()?;
@@ -382,10 +383,53 @@ impl AccountStore for PgAdminAccountStore {
                 "invalid default account concurrency",
             )
         })?;
+        let priority_summary = if account.provider_kind.as_str() == "openai"
+            && account.authentication_kind == "oauth"
+        {
+            let row = sqlx::query(
+                "select g.mode as priority_global_mode, \
+                        g.auto_rule as priority_global_auto_rule, \
+                        pa.mode as priority_mode, \
+                        pa.auto_rule as priority_auto_rule, \
+                        pa.auto_hold as priority_auto_hold, \
+                        pa.auto_hold_reset_at as priority_auto_hold_reset_at, \
+                        pa.auto_hold_at as priority_auto_hold_at, \
+                        pa.checkpoint as priority_checkpoint \
+                   from codex_priority_global g \
+                   left join codex_priority_accounts pa on pa.account_id = $1 \
+                  where g.id = 1",
+            )
+            .bind(&account_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|source| {
+                admin_store_error(
+                    ENTITY,
+                    postgres_unavailable("load account priority summary", source),
+                )
+            })?;
+            crate::postgres::priority_policy::priority_summary_from_joined_row(
+                &row,
+                account.provider_kind.as_str(),
+                &account.authentication_kind,
+                now,
+            )
+            .map_err(|source| {
+                AdminStoreError::new(
+                    AdminStoreErrorKind::Invalid,
+                    ENTITY,
+                    "invalid account priority summary",
+                )
+                .with_source(source)
+            })?
+        } else {
+            None
+        };
         Ok(Some(AccountPageItem {
             capacity: account_capacity(&account, default_concurrency, runtime.in_flight.as_ref()),
             account,
             projection,
+            priority_summary,
         }))
     }
 

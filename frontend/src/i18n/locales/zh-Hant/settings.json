@@ -401,19 +401,48 @@
     },
     "priority": {
       "title": "快速模式",
-      "description": "為未指定快速模式的請求設定默認檔位",
+      "description": "為未單獨設置的賬號設定默認加速檔位與雙向自動調度規則",
+      "modes": {
+        "fast": "Fast",
+        "ultrafast": "Ultrafast"
+      },
       "modeHelp": {
         "default": "沿用客戶端與分組的現有決定",
-        "enabled": "賬號未單獨設置時請求優先檔",
-        "disabled": "賬號未單獨設置時不請求優先檔"
+        "enabled": "繼承全局的賬號默認請求 Fast 檔位",
+        "ultrafast": "繼承全局的賬號默認請求 Ultrafast 檔位",
+        "disabled": "繼承全局的賬號不請求加速檔位，且不觸發自動開啓"
       },
-      "autoOff": "配額重置後關閉",
-      "autoOffHint": "跟隨全局的賬號使用這個默認值",
+      "activeAutoHolds": "當前有 {count} 個賬號保留自動暫停鎖",
+      "clearAllAutoHolds": "解除全部自動暫停",
+      "clearedAutoHolds": "已解除 {count} 個賬號的自動暫停",
+      "autoRule": {
+        "title": "自動調度規則",
+        "globalHint": "繼承全局規則的賬號生效，不改動手工指定的賬號檔位",
+        "windowLabel": "目標窗口",
+        "windows": {
+          "weekly": "周窗口 7d",
+          "5h": "5h 窗口"
+        },
+        "autoEnableToggle": "臨近重置富餘自動開啓",
+        "targetMode": "開啓檔位",
+        "leadHours": "距重置小於等於",
+        "hoursUnit": "小時",
+        "maxUsedPercent": "已用低於",
+        "stopOnReset": "窗口重置後自動關閉",
+        "stopAtToggle": "已用達到上限時提前關閉",
+        "stopAtUsedPercent": "提前關閉閾值"
+      },
+      "validation": {
+        "leadHours": "距重置小時數須為 1–{max} 的整數",
+        "maxUsedPercent": "自動開啓已用上限須為 1–100 的整數",
+        "stopAtUsedPercent": "提前關閉閾值須為 1–100 的整數",
+        "thresholdOrder": "自動開啓已用上限不可高於提前關閉閾值"
+      },
       "help": {
         "label": "快速模式規則",
         "groupCap": "分組已禁用快速模式時仍按分組限制生效",
         "explicitTier": "客戶端顯式指定的 flex 等檔位保持不變",
-        "scope": "不作用於 Images、Search 與 xAI 請求，不改變計費模型"
+        "scope": "僅作用於 OpenAI OAuth 賬號，不作用於 Images、Search 與 xAI 請求"
       },
       "save": "保存快速模式",
       "undo": "撤銷快速模式更改",

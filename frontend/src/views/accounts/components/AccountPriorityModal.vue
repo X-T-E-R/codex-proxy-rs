@@ -19,7 +19,7 @@ const { t } = useI18n({ useScope: 'global' })
     v-model="open"
     :title="t('accounts.priority.title')"
     :description="t('accounts.priority.modalDescription')"
-    width="42rem"
+    width="46rem"
   >
     <div v-if="account" class="grid gap-4">
       <div class="flex items-center justify-between gap-4 rounded-cp bg-cp-fill-quaternary px-4 py-3">

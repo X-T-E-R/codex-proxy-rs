@@ -82,6 +82,7 @@ impl CodexCredentialQuotaService {
             reset_consume_locks: ResetCreditLocks::default(),
             quota_policy: None,
             priority_policy: None,
+            priority_observe_permits: Arc::new(tokio::sync::Semaphore::new(64)),
             policy_refreshes: Mutex::new(BTreeMap::new()),
             initial_sync_delays: Arc::new(|| {
                 crate::jitter::uniform_delay(
@@ -423,7 +424,7 @@ impl CodexCredentialQuotaService {
             return Ok(());
         }
         self.scheduling.observe(&snapshot);
-        self.observe_priority(&snapshot).await;
+        self.observe_priority(account, &snapshot).await;
         if snapshot.quota().is_exhausted() {
             summary.exhausted += 1;
         } else {
@@ -671,7 +672,7 @@ impl CodexCredentialQuotaService {
             return Err(CodexCredentialQuotaError::RevisionConflict);
         }
         self.scheduling.observe(&snapshot);
-        self.observe_priority(&snapshot).await;
+        self.observe_priority(&account, &snapshot).await;
         Ok(snapshot)
     }
 

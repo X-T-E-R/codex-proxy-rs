@@ -187,6 +187,8 @@ pub struct CodexCredentialQuotaService {
     policy_refreshes: Mutex<BTreeMap<ProviderAccountId, Instant>>,
     priority_policy:
         Option<Arc<dyn gateway_core::provider_ports::priority_policy::PriorityPolicyStore>>,
+    /// 被动响应头快速模式检查点异步落库的有界并发槽位，避免阻塞推理终态交付
+    priority_observe_permits: Arc<tokio::sync::Semaphore>,
     /// 首查随机延迟采样器；测试注入固定值获得确定性节奏。
     initial_sync_delays: CodexInitialSyncDelays,
 }

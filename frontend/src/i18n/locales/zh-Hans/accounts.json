@@ -527,25 +527,42 @@
     },
     "priority": {
       "title": "快速模式",
-      "effective": "当前生效：未命中分组时 {mode}",
-      "effectiveAutoOff": "自动关闭 {state}",
+      "effective": "当前生效：{mode}",
       "modeLabel": "账号档位",
       "modeAria": "账号快速模式",
       "modes": {
-        "inherit": "跟随全局"
+        "inherit": "继承全局"
       },
-      "autoOff": "配额重置后关闭",
-      "autoOffAria": "账号配额重置后关闭",
+      "autoRuleLabel": "自动调度规则",
+      "autoRuleAria": "账号自动调度规则",
+      "autoRuleModes": {
+        "off": "关闭自动",
+        "custom": "自定义规则"
+      },
+      "manualModeHint": "当前为手工指定档位，自动调度规则仅在切换回「继承全局」后生效",
+      "clearAutoHold": "解除本次自动暂停",
+      "clearedAutoHold": "已解除该账号的自动暂停",
+      "storedHoldWhileAutoActive": "当前因临近重置富余已自动开启，账号仍保留旧的重置暂停锁",
+      "checkpointSummary": "{window} · 已用 {used} · 重置 {reset}",
+      "badge": {
+        "autoPaused": "自动暂停",
+        "openConfig": "点击配置账号快速模式"
+      },
       "status": {
-        "awaitingBaseline": "等待新的配额观察",
-        "armed": "已绑定当前配额，重置后自动关闭",
-        "quotaReset": "已因配额重置自动关闭"
+        "off": "自动调度未开启",
+        "manual": "手工档位生效",
+        "globalDisabled": "全局已禁用快速模式",
+        "awaitingBaseline": "等待目标窗口配额观测",
+        "armed": "已就绪，监听目标窗口变化",
+        "autoEnabled": "临近重置富余，自动开启 {mode}",
+        "quotaReset": "窗口重置后已自动暂停",
+        "quotaCeiling": "达到已用上限，本周期已自动暂停"
       },
       "help": {
-        "label": "快速模式自动关闭规则",
-        "baseline": "开启后先记录一次可靠配额，确认出现新的配额代次后才会关闭快速模式，修改配置会重新绑定观察",
-        "inherit": "自动关闭跟随全局时使用全局默认值，也可为这个账号单独开启或关闭",
-        "percent": "窗口代次推进且有额度重置证据后自动关闭"
+        "label": "快速模式自动调度规则",
+        "baseline": "仅在真实观测到目标窗口的配额与重置时刻后生效，不把缺失周窗口回退为 5h",
+        "inherit": "手工档位始终优先且不被自动化改写；仅「继承全局」账号参与自动开启与自动暂停",
+        "percent": "窗口跨代重置或达到已用上限时自动暂停，可随时一键解除"
       },
       "refresh": "刷新快速模式状态",
       "save": "保存快速模式",
@@ -553,7 +570,7 @@
       "saved": "快速模式设置已保存",
       "loadFailed": "快速模式设置加载失败",
       "conflict": "设置已被其他管理员更新，最新值已载入，请确认后重新保存",
-      "modalDescription": "为该账号配置快速模式档位与配额重置自动关闭规则",
+      "modalDescription": "为该账号配置快速模式档位与双向自动调度规则",
       "policySettings": "策略设置"
     },
     "quotaForecast": {

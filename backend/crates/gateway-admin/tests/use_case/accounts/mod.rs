@@ -728,6 +728,7 @@ impl FakeAccountStore {
             },
             account,
             projection: resolve_account_status(&facts, std::time::SystemTime::now()),
+            priority_summary: None,
         }
     }
 }

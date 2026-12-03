@@ -527,25 +527,42 @@
     },
     "priority": {
       "title": "Fast mode",
-      "effective": "Currently effective: {mode} without a matching group",
-      "effectiveAutoOff": "auto-disable {state}",
+      "effective": "Effective: {mode}",
       "modeLabel": "Account tier",
       "modeAria": "Account fast mode",
       "modes": {
-        "inherit": "Follow global"
+        "inherit": "Inherit global"
       },
-      "autoOff": "Disable after quota reset",
-      "autoOffAria": "Disable after quota reset for this account",
+      "autoRuleLabel": "Automatic rule",
+      "autoRuleAria": "Account automatic fast mode rule",
+      "autoRuleModes": {
+        "off": "Disable auto",
+        "custom": "Custom rule"
+      },
+      "manualModeHint": "Manual tier is active; automatic rules only apply when set to Inherit global",
+      "clearAutoHold": "Clear auto-hold",
+      "clearedAutoHold": "Auto-hold cleared for this account",
+      "storedHoldWhileAutoActive": "Auto-enabled on surplus, while a stored reset hold remains clearable",
+      "checkpointSummary": "{window} · {used} used · resets {reset}",
+      "badge": {
+        "autoPaused": "Auto-paused",
+        "openConfig": "Configure account fast mode"
+      },
       "status": {
-        "awaitingBaseline": "Waiting for a new quota observation",
-        "armed": "Bound to the current quota, disables after reset",
-        "quotaReset": "Disabled after a quota reset"
+        "off": "Automation off",
+        "manual": "Manual tier active",
+        "globalDisabled": "Disabled globally",
+        "awaitingBaseline": "Waiting for target window observation",
+        "armed": "Armed on target window",
+        "autoEnabled": "Auto-enabled {mode} on surplus",
+        "quotaReset": "Auto-paused after window reset",
+        "quotaCeiling": "Auto-paused at usage ceiling"
       },
       "help": {
-        "label": "Fast mode auto-disable rules",
-        "baseline": "Enabling records one reliable quota observation first, fast mode turns off once a new quota generation is confirmed, changing the policy rebinds a new observation",
-        "inherit": "Following global uses the global default, or set it explicitly for this account",
-        "percent": "Automatically turns off once the window generation advances and quota reset evidence is confirmed"
+        "label": "Fast mode automation rules",
+        "baseline": "Evaluates only genuinely observed target windows; missing weekly windows never fall back to 5h",
+        "inherit": "Manual tiers stay manual and are never overwritten; only accounts inheriting global participate in automation",
+        "percent": "Auto-pauses on confirmed rollover or ceiling hit, and can be cleared in one click"
       },
       "refresh": "Refresh fast mode status",
       "save": "Save fast mode",
@@ -553,7 +570,7 @@
       "saved": "Fast mode settings saved",
       "loadFailed": "Could not load fast mode settings",
       "conflict": "Another administrator updated these settings. The latest values are loaded, review and save again",
-      "modalDescription": "Configure fast mode tier and auto-disable rules after quota reset for this account",
+      "modalDescription": "Configure fast mode tier and bidirectional automatic rules for this account",
       "policySettings": "Policy settings"
     },
     "quotaForecast": {

@@ -401,19 +401,48 @@
     },
     "priority": {
       "title": "快速模式",
-      "description": "为未指定快速模式的请求设定默认档位",
+      "description": "为未单独设置的账号设定默认加速档位与双向自动调度规则",
+      "modes": {
+        "fast": "Fast",
+        "ultrafast": "Ultrafast"
+      },
       "modeHelp": {
         "default": "沿用客户端与分组的现有决定",
-        "enabled": "账号未单独设置时请求优先档",
-        "disabled": "账号未单独设置时不请求优先档"
+        "enabled": "继承全局的账号默认请求 Fast 档位",
+        "ultrafast": "继承全局的账号默认请求 Ultrafast 档位",
+        "disabled": "继承全局的账号不请求加速档位，且不触发自动开启"
       },
-      "autoOff": "配额重置后关闭",
-      "autoOffHint": "跟随全局的账号使用这个默认值",
+      "activeAutoHolds": "当前有 {count} 个账号保留自动暂停锁",
+      "clearAllAutoHolds": "解除全部自动暂停",
+      "clearedAutoHolds": "已解除 {count} 个账号的自动暂停",
+      "autoRule": {
+        "title": "自动调度规则",
+        "globalHint": "继承全局规则的账号生效，不改动手工指定的账号档位",
+        "windowLabel": "目标窗口",
+        "windows": {
+          "weekly": "周窗口 7d",
+          "5h": "5h 窗口"
+        },
+        "autoEnableToggle": "临近重置富余自动开启",
+        "targetMode": "开启档位",
+        "leadHours": "距重置小于等于",
+        "hoursUnit": "小时",
+        "maxUsedPercent": "已用低于",
+        "stopOnReset": "窗口重置后自动关闭",
+        "stopAtToggle": "已用达到上限时提前关闭",
+        "stopAtUsedPercent": "提前关闭阈值"
+      },
+      "validation": {
+        "leadHours": "距重置小时数须为 1–{max} 的整数",
+        "maxUsedPercent": "自动开启已用上限须为 1–100 的整数",
+        "stopAtUsedPercent": "提前关闭阈值须为 1–100 的整数",
+        "thresholdOrder": "自动开启已用上限不可高于提前关闭阈值"
+      },
       "help": {
         "label": "快速模式规则",
         "groupCap": "分组已禁用快速模式时仍按分组限制生效",
         "explicitTier": "客户端显式指定的 flex 等档位保持不变",
-        "scope": "不作用于 Images、Search 与 xAI 请求，不改变计费模型"
+        "scope": "仅作用于 OpenAI OAuth 账号，不作用于 Images、Search 与 xAI 请求"
       },
       "save": "保存快速模式",
       "undo": "撤销快速模式更改",

@@ -1372,26 +1372,27 @@ GET 和 POST 均返回 `enabled`、`leadMinutes`、`nextDiscoveryAtDisplay`、`n
 
 | 方法 | 路由 | 内容 |
 | --- | --- | --- |
-| `GET` | `/api/admin/priority-policy` | 全局 `revision`、`mode`、`autoOffOnQuotaReset` |
-| `POST` | `/api/admin/priority-policy/update` | 保存 `{expectedRevision,mode,autoOffOnQuotaReset}` |
-| `GET` | `/api/admin/accounts/priority-policy?accountId=...` | OpenAI OAuth 账号配置及生效状态 |
-| `POST` | `/api/admin/accounts/priority-policy/update` | 保存 `{accountId,expectedRevision,mode,autoOffOnQuotaReset}` |
+| `GET` | `/api/admin/priority-policy` | 全局 `revision`、`mode`、`autoRule`、`activeAutoHoldCount` |
+| `POST` | `/api/admin/priority-policy/update` | 保存 `{expectedRevision,mode,autoRule}` |
+| `POST` | `/api/admin/priority-policy/clear-auto-holds` | 一键解除全部账号的运行态自动暂停锁，返回 `{clearedCount}` |
+| `GET` | `/api/admin/accounts/priority-policy?accountId=...` | OpenAI OAuth 账号配置、生效档位及检查点状态 |
+| `POST` | `/api/admin/accounts/priority-policy/update` | 保存 `{accountId,expectedRevision,mode,autoRule}` |
+| `POST` | `/api/admin/accounts/priority-policy/clear-auto-hold` | 解除单账号运行态自动暂停锁 `{accountId}`，返回最新账号策略 |
 
-全局 `mode` 为 `default`、`enabled` 或 `disabled`，默认 `default` 保留原请求/分组决定；账号 `mode` 为
-`inherit`、`enabled` 或 `disabled`。账号显式配置覆盖全局，但分组 `disabled` 仍禁止快速模式。
-生效后仅对所选账号目录声明 `priority` 的 OpenAI 推理请求强制设置 `service_tier=priority`；禁用仅降级 `priority`、`fast` 或 `ultrafast` 并保留显式 `flex`，
+全局 `mode` 为 `default`、`enabled`、`ultrafast` 或 `disabled`，默认 `default` 保留原请求/分组决定；账号 `mode` 为
+`inherit`、`default`、`enabled`、`ultrafast` 或 `disabled`。分组 `disabled` 仍为硬上限；账号显式手工档位始终优先且不被自动化改写；仅 `inherit` 账号参与自动调度，且全局 `disabled` 时不触发自动开启。
+生效后仅对所选账号目录声明对应档位（`priority` / `ultrafast`）的 OpenAI 推理请求改写 `service_tier`；禁用仅降级 `priority`、`fast` 或 `ultrafast` 并保留显式 `flex`，
 不用于 Images、独立 Search 或 xAI。HTTP/WS 共用所选账号策略，同一次请求的同账号重试保持冻结值
 
-全局 `autoOffOnQuotaReset` 为布尔值，默认 `false`；账号该字段为 `null` 时继承全局，`true/false`
-显式覆盖。账号读值另含 `effectiveMode`、`effectiveAutoOffOnQuotaReset`、`global` 和
-`status:{armed,lastObservedAt,lastAutoOffAt,reason}`。`effectiveMode` 不包含具体请求的分组限制
+`autoRule` 为结构化双向规则 `{window,stopOnReset,stopAtUsedPercent,autoEnable}`：
+`window` 为 `weekly`（默认）或 `5h`，只评估真实观测到的目标窗口，不把缺失周窗口静默回退为 `5h`；
+`autoEnable` 可为 `null` 或 `{targetMode,leadHours,maxUsedPercent}`，其中 `targetMode` 仅允许 `enabled` / `ultrafast`，`leadHours` 范围 `weekly` 为 `1..=167`、`5h` 为 `1..=4`，`maxUsedPercent` 与 `stopAtUsedPercent` 均为 `1..=100`，两者同时配置时要求 `maxUsedPercent <= stopAtUsedPercent`。
+账号 `autoRule` 为 `null` 时继承全局规则，非空对象（含显式全关规则）独立覆写全局
 
-开启自动关闭后，`awaiting_baseline` 表示等待可靠新观测，`armed` 表示已绑定基线，`quota_reset`
-表示已确认该账号窗口重置并持久设置账号 `mode=disabled`，`off` 表示未启用。
-重置须来自同一凭据身份、更新的观测和同一额度窗口标识，且新重置边界比旧边界推进超过 2 秒。
-观测已跨过旧边界即可确认，不要求恰好捕获 0/1% 用量；旧边界之前的提前重置还须同时观察到已用比例下降。
-旧观测、读取失败、单独的用量下降或未跨旧边界的单独时间修正不触发关闭。
-各账号独立关闭，不修改全局模式、不消费重置卡。重新开启会绑定新基线；配置冲突返回 `409`，重新读取后再保存
+账号读值包含 `effectiveMode`、`effectiveAutoRule`、`global` 和 `status:{armed,autoActive,autoHold,autoHoldResetAt,autoHoldAt,lastObservedAt,checkpoint,reason}`；`checkpoint` 含服务端按部署时区格式化的 `resetAtDisplay`。账号分页列表在每个 OpenAI OAuth 账号上直接内嵌 `prioritySummary:{mode,effectiveMode,autoHold,autoActive,reason}`，不增加按行查询
+
+自动调度只更新运行态检查点与 `autoHold`（`quota_reset` / `quota_ceiling`），不修改账号手工 `mode`，不递增管理员 CAS `revision`，也不消费重置卡。
+跨代重置确认绑定稳定上游 `owner_key`（账号 ID + 上游 user/workspace）与同一窗口标识，允许跨样本凭据 `credential_revision` 递增（写时仍在行锁内校验当前凭据版本），要求观测时刻越过旧 `resetAt` 且新 `resetAt` 推进超过 2 秒；配置冲突返回 `409`，一键解除自动暂停绝不改动手工 `mode=disabled` 账号
 
 ## 6. 账号分组
 

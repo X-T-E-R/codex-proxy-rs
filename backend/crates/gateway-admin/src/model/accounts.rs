@@ -225,6 +225,9 @@ pub struct AccountPageItem {
     pub account: AccountRecord,
     pub projection: AccountStatusProjection,
     pub capacity: AccountCapacity,
+    /// OpenAI OAuth 账号的内嵌快速模式摘要；其余账号为 `None`
+    pub priority_summary:
+        Option<gateway_core::provider_ports::priority_policy::AccountPrioritySummary>,
 }
 
 /// 网关配置的账号并发上限与查询时的占用，不包含排队请求或上游隐藏限制

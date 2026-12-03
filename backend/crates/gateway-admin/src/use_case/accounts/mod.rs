@@ -63,9 +63,16 @@ pub trait AccountsService: Send + Sync {
         &self,
         _expected: u64,
         _mode: gateway_core::account::FastMode,
-        _auto_off: bool,
+        _auto_rule: gateway_core::provider_ports::priority_policy::PriorityAutoRule,
         _context: &MutationContext,
     ) -> Result<gateway_core::provider_ports::priority_policy::GlobalPriorityPolicy, AdminError>
+    {
+        Err(AdminError::unavailable("快速模式暂不可用"))
+    }
+    async fn clear_priority_auto_holds(
+        &self,
+        _context: &MutationContext,
+    ) -> Result<gateway_core::provider_ports::priority_policy::ClearAutoHoldsResult, AdminError>
     {
         Err(AdminError::unavailable("快速模式暂不可用"))
     }
@@ -81,7 +88,15 @@ pub trait AccountsService: Send + Sync {
         _id: &ProviderAccountId,
         _expected: u64,
         _mode: gateway_core::provider_ports::priority_policy::AccountPriorityMode,
-        _auto_off: Option<bool>,
+        _auto_rule: Option<gateway_core::provider_ports::priority_policy::PriorityAutoRule>,
+        _context: &MutationContext,
+    ) -> Result<gateway_core::provider_ports::priority_policy::AccountPriorityPolicy, AdminError>
+    {
+        Err(AdminError::unavailable("快速模式暂不可用"))
+    }
+    async fn clear_account_priority_auto_hold(
+        &self,
+        _id: &ProviderAccountId,
         _context: &MutationContext,
     ) -> Result<gateway_core::provider_ports::priority_policy::AccountPriorityPolicy, AdminError>
     {
@@ -579,6 +594,7 @@ impl DefaultAccountsService {
             usage,
             account: stored.account,
             quota,
+            priority_summary: stored.priority_summary,
         })
     }
 }
@@ -600,19 +616,32 @@ impl AccountsService for DefaultAccountsService {
         &self,
         expected: u64,
         mode: gateway_core::account::FastMode,
-        auto_off: bool,
+        auto_rule: gateway_core::provider_ports::priority_policy::PriorityAutoRule,
         context: &MutationContext,
     ) -> Result<gateway_core::provider_ports::priority_policy::GlobalPriorityPolicy, AdminError>
     {
+        auto_rule.validate().map_err(map_priority_policy_error)?;
         self.priority_policy
             .as_ref()
             .ok_or_else(|| AdminError::unavailable("快速模式暂不可用"))?
             .update_global(
                 expected,
                 mode,
-                auto_off,
+                auto_rule,
                 &format!("{:?}:{}", context.actor, context.request_id),
             )
+            .await
+            .map_err(map_priority_policy_error)
+    }
+    async fn clear_priority_auto_holds(
+        &self,
+        context: &MutationContext,
+    ) -> Result<gateway_core::provider_ports::priority_policy::ClearAutoHoldsResult, AdminError>
+    {
+        self.priority_policy
+            .as_ref()
+            .ok_or_else(|| AdminError::unavailable("快速模式暂不可用"))?
+            .clear_auto_holds(&format!("{:?}:{}", context.actor, context.request_id))
             .await
             .map_err(map_priority_policy_error)
     }
@@ -633,10 +662,13 @@ impl AccountsService for DefaultAccountsService {
         id: &ProviderAccountId,
         expected: u64,
         mode: gateway_core::provider_ports::priority_policy::AccountPriorityMode,
-        auto_off: Option<bool>,
+        auto_rule: Option<gateway_core::provider_ports::priority_policy::PriorityAutoRule>,
         context: &MutationContext,
     ) -> Result<gateway_core::provider_ports::priority_policy::AccountPriorityPolicy, AdminError>
     {
+        if let Some(rule) = &auto_rule {
+            rule.validate().map_err(map_priority_policy_error)?;
+        }
         self.priority_policy
             .as_ref()
             .ok_or_else(|| AdminError::unavailable("快速模式暂不可用"))?
@@ -644,7 +676,23 @@ impl AccountsService for DefaultAccountsService {
                 id.as_str(),
                 expected,
                 mode,
-                auto_off,
+                auto_rule,
+                &format!("{:?}:{}", context.actor, context.request_id),
+            )
+            .await
+            .map_err(map_priority_policy_error)
+    }
+    async fn clear_account_priority_auto_hold(
+        &self,
+        id: &ProviderAccountId,
+        context: &MutationContext,
+    ) -> Result<gateway_core::provider_ports::priority_policy::AccountPriorityPolicy, AdminError>
+    {
+        self.priority_policy
+            .as_ref()
+            .ok_or_else(|| AdminError::unavailable("快速模式暂不可用"))?
+            .clear_account_auto_hold(
+                id.as_str(),
                 &format!("{:?}:{}", context.actor, context.request_id),
             )
             .await
@@ -820,6 +868,7 @@ impl AccountsService for DefaultAccountsService {
                     account: item.account,
                     projection: item.projection,
                     quota,
+                    priority_summary: item.priority_summary,
                 })
             })
             .collect::<Result<Vec<_>, AdminError>>()?;
@@ -1440,6 +1489,7 @@ fn map_priority_policy_error(
 ) -> AdminError {
     use gateway_core::provider_ports::priority_policy::PriorityPolicyError;
     match error {
+        PriorityPolicyError::Invalid => AdminError::invalid("快速模式自动调度参数超出允许范围"),
         PriorityPolicyError::NotFound => {
             AdminError::invalid("快速模式账号覆盖仅支持 OpenAI OAuth 账号")
         }

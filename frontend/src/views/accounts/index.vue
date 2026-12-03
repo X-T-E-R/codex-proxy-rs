@@ -4,7 +4,7 @@ import type { Account } from '@/api'
 import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZPageHeader, ZPagination, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
 
 import { ChevronDown } from '@lucide/vue'
-import { ref, shallowRef } from 'vue'
+import { onScopeDispose, ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
@@ -23,6 +23,7 @@ import AccountEditModal from './components/AccountEditModal.vue'
 import AccountFilters from './components/AccountFilters.vue'
 import AccountIdentityCell from './components/AccountIdentityCell.vue'
 import AccountOverviewCards from './components/AccountOverviewCards.vue'
+import AccountPriorityBadge from './components/AccountPriorityBadge.vue'
 import AccountPriorityModal from './components/AccountPriorityModal.vue'
 import AccountPriorityPolicy from './components/AccountPriorityPolicy.vue'
 import AccountQuotaPolicy from './components/AccountQuotaPolicy.vue'
@@ -33,6 +34,7 @@ import { useAccountConnectionTest } from './composables/useAccountConnectionTest
 import { useAccountEditor } from './composables/useAccountEditor'
 import { useAccountImportTasks } from './composables/useAccountImportTasks'
 import { useAccountMutations } from './composables/useAccountMutations'
+import { subscribeAccountPrioritySummary } from './composables/useAccountPriorityPolicy'
 import { useAccountsQuery } from './composables/useAccountsQuery'
 import { useAccountsTable } from './composables/useAccountsTable'
 import { accountColumns } from './constants'
@@ -69,10 +71,15 @@ const {
   accountSummary,
   accountPagination,
   replaceAccount,
+  patchAccountPrioritySummary,
   handlePageChange,
   handlePageSizeChange,
   handleSortChange,
 } = useAccountsQuery()
+
+// 账号快速模式弹窗或展开面板保存后，作废在飞分页并静默回读以同步徽章
+const stopPrioritySummarySync = subscribeAccountPrioritySummary(patchAccountPrioritySummary)
+onScopeDispose(stopPrioritySummarySync)
 
 const {
   groups,
@@ -336,6 +343,17 @@ const {
             <template #planType="{ row }">
               <div class="flex min-w-0 justify-center">
                 <AccountPlanBadge :authentication-kind="row.authenticationKind" :plan-type="row.planType" :plan-type-display="row.planTypeDisplay" />
+              </div>
+            </template>
+
+            <template #priority="{ row }">
+              <div class="flex min-w-0 justify-center">
+                <AccountPriorityBadge
+                  v-if="isOpenAiOAuthAccount(row) && row.prioritySummary"
+                  :summary="row.prioritySummary"
+                  @click="openPriorityModal(row)"
+                />
+                <span v-else class="text-cp-xs text-cp-text-quaternary">—</span>
               </div>
             </template>
 

@@ -1,5 +1,5 @@
 import type { TableSort } from '@codex-proxy/ui'
-import type { Account } from '@/api'
+import type { Account, AccountPrioritySummary } from '@/api'
 
 import { computed, onMounted, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
@@ -68,6 +68,17 @@ export function useAccountsQuery() {
     return query.items.value.some(account => account.id === updated.id)
   }
 
+  function patchAccountPrioritySummary(accountId: string, summary: AccountPrioritySummary) {
+    // 保留用户已触发但尚未完成的翻页目标，再作废旧查询避免旧响应覆盖徽章
+    const page = query.page.value
+    const pageSize = query.pageSize.value
+    query.invalidate()
+    query.items.value = query.items.value.map(account =>
+      account.id === accountId ? { ...account, prioritySummary: summary } : account,
+    )
+    void query.execute({ page, pageSize, background: true })
+  }
+
   watch(searchQuery, (_value, _previous, onCleanup) => {
     const timer = setTimeout(() => {
       void query.reloadFromStart()
@@ -99,6 +110,7 @@ export function useAccountsQuery() {
     accountSummary,
     accountPagination,
     replaceAccount,
+    patchAccountPrioritySummary,
     handlePageChange,
     handlePageSizeChange,
     handleSortChange,

@@ -401,19 +401,48 @@
     },
     "priority": {
       "title": "Fast mode",
-      "description": "Default tier for requests that do not set fast mode",
+      "description": "Default tier and bidirectional automatic switching rules for inheriting accounts",
+      "modes": {
+        "fast": "Fast",
+        "ultrafast": "Ultrafast"
+      },
       "modeHelp": {
         "default": "Keep existing client and group decisions",
-        "enabled": "Accounts without an override request the priority tier",
-        "disabled": "Accounts without an override do not request the priority tier"
+        "enabled": "Inheriting accounts default to the Fast tier",
+        "ultrafast": "Inheriting accounts default to the Ultrafast tier",
+        "disabled": "Inheriting accounts never request fast tiers or auto-enable"
       },
-      "autoOff": "Disable after quota reset",
-      "autoOffHint": "Applies to accounts that follow global",
+      "activeAutoHolds": "{count} account(s) have a stored auto-hold",
+      "clearAllAutoHolds": "Clear all auto-holds",
+      "clearedAutoHolds": "Cleared auto-hold on {count} account(s)",
+      "autoRule": {
+        "title": "Automatic rules",
+        "globalHint": "Applies to accounts inheriting global rules; manual account overrides stay untouched",
+        "windowLabel": "Target window",
+        "windows": {
+          "weekly": "Weekly 7d",
+          "5h": "5h window"
+        },
+        "autoEnableToggle": "Auto-enable on late-window surplus",
+        "targetMode": "Target tier",
+        "leadHours": "Within reset",
+        "hoursUnit": "h",
+        "maxUsedPercent": "Used below",
+        "stopOnReset": "Auto-disable after window reset",
+        "stopAtToggle": "Stop early at used ceiling",
+        "stopAtUsedPercent": "Ceiling threshold"
+      },
+      "validation": {
+        "leadHours": "Lead hours must be an integer between 1 and {max}",
+        "maxUsedPercent": "Auto-enable max used must be an integer between 1 and 100",
+        "stopAtUsedPercent": "Stop ceiling must be an integer between 1 and 100",
+        "thresholdOrder": "Auto-enable max used cannot exceed the stop ceiling"
+      },
       "help": {
         "label": "Fast mode rules",
         "groupCap": "A group with fast mode disabled still caps requests",
         "explicitTier": "Explicit client tiers such as flex are preserved",
-        "scope": "Does not apply to Images, Search or xAI requests and does not change the billing model"
+        "scope": "Applies only to OpenAI OAuth accounts; does not affect Images, Search or xAI requests"
       },
       "save": "Save fast mode",
       "undo": "Discard fast mode changes",

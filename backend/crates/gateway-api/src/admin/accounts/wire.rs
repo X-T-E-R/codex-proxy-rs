@@ -317,6 +317,9 @@ pub struct AccountView {
     pub updated_at_display: String,
     pub quota: AccountQuotaView,
     pub usage: AccountUsageView,
+    /// OpenAI OAuth 账号内嵌的快速模式摘要；其余账号为 `null`
+    pub priority_summary:
+        Option<gateway_core::provider_ports::priority_policy::AccountPrioritySummary>,
     /// 显式关闭的可选功能；空数组表示全部继承全局
     pub disabled_optional_features: Vec<String>,
 }

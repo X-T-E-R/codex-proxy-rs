@@ -5,7 +5,10 @@ use super::*;
 pub(crate) struct AdminAccountPageRows {
     pub(crate) config_revision: AdminRevision,
     pub(crate) default_concurrency: u64,
-    pub(crate) accounts: Vec<ProviderAccountSummary>,
+    pub(crate) accounts: Vec<(
+        ProviderAccountSummary,
+        Option<gateway_core::provider_ports::priority_policy::AccountPrioritySummary>,
+    )>,
     pub(crate) total: u64,
     pub(crate) summary: AccountSummary,
 }
@@ -106,6 +109,12 @@ pub(crate) async fn load_admin_account_page(
            select config_revision, usage_retention_days, max_concurrent_per_account
              from runtime_settings
             where id = 1
+         ),
+         priority_global as (
+           select mode as priority_global_mode,
+                  auto_rule as priority_global_auto_rule
+             from codex_priority_global
+            where id = 1
          )
          select coalesce(p.enabled, true) as outbound_proxy_enabled, coalesce(p.max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, p.auto_location, p.detected_location_json, p.location_country, p.location_region, p.location_city, p.location_timezone, a.outbound_proxy_id, a.outbound_proxy_url, a.id, a.provider_kind, a.name, a.notes, a.email, a.upstream_user_id,
                 a.upstream_account_id, a.plan_type, a.authentication_kind,
@@ -114,6 +123,10 @@ pub(crate) async fn load_admin_account_page(
                 a.credential_state, a.quota_access_state, a.quota_evidence,
                 a.quota_access_observed_at, a.quota_reset_at, a.last_error_reason,
                 a.last_error_message, a.credential_observed_at, a.created_at, a.updated_at,
+                priority_global.priority_global_mode, priority_global.priority_global_auto_rule,
+                pa.mode as priority_mode, pa.auto_rule as priority_auto_rule,
+                pa.auto_hold as priority_auto_hold, pa.auto_hold_reset_at as priority_auto_hold_reset_at,
+                pa.auto_hold_at as priority_auto_hold_at, pa.checkpoint as priority_checkpoint,
                 filtered_total.filtered_total,
                 global_summary.summary_total, global_summary.summary_normal,
                 global_summary.summary_quota_exhausted, global_summary.summary_rate_limited,
@@ -122,6 +135,7 @@ pub(crate) async fn load_admin_account_page(
            from filtered_total
            cross join global_summary
            cross join settings
+           cross join priority_global
            left join lateral (
              select ordered.*, row_number() over ()::bigint as page_position
                from (
@@ -135,6 +149,7 @@ pub(crate) async fn load_admin_account_page(
            ) page on true
            left join provider_accounts a on a.id = page.id
            left join outbound_proxies p on p.id = a.outbound_proxy_id
+           left join codex_priority_accounts pa on pa.account_id = a.id
           order by page.page_position"
     );
     // 排序事实与本页总数共享同一快照，避免一次查询混入不同源版本
@@ -202,7 +217,36 @@ pub(crate) async fn load_admin_account_page(
                 .flatten()
                 .map(|_| row)
         })
-        .map(account_summary_from_row)
+        .map(|row| {
+            let provider_kind: String =
+                row.try_get("provider_kind")
+                    .map_err(|source| StoreError::InvalidData {
+                        source: Some(source.into()),
+                        entity: ENTITY,
+                        message: "invalid provider_kind".to_owned(),
+                    })?;
+            let authentication_kind: String =
+                row.try_get("authentication_kind")
+                    .map_err(|source| StoreError::InvalidData {
+                        source: Some(source.into()),
+                        entity: ENTITY,
+                        message: "invalid authentication_kind".to_owned(),
+                    })?;
+            let priority_summary =
+                crate::postgres::priority_policy::priority_summary_from_joined_row(
+                    &row,
+                    &provider_kind,
+                    &authentication_kind,
+                    now,
+                )
+                .map_err(|source| StoreError::InvalidData {
+                    source: Some(source.into()),
+                    entity: ENTITY,
+                    message: "invalid priority policy summary".to_owned(),
+                })?;
+            let summary = account_summary_from_row(row)?;
+            Ok((summary, priority_summary))
+        })
         .collect::<StoreResult<Vec<_>>>()
         .map_err(|error| admin_store_error(ENTITY, error))?;
     Ok(AdminAccountPageRows {
