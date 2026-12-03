@@ -1319,3 +1319,93 @@ fn credential_cas_preserves_access_token_expired_reason_even_without_message() {
     );
     assert_eq!(state.message, None);
 }
+
+#[test]
+fn refresh_query_proactive_plan_matches_only_due_ready_accounts_and_respects_stagger() {
+    let now = SystemTime::now();
+    let provider = ProviderKind::new("openai").expect("provider");
+    let query = ProviderRefreshQuery::new(
+        provider.clone(),
+        now + Duration::from_secs(5 * 60),
+        now - Duration::from_secs(2 * 60 * 60),
+        now,
+        Vec::new(),
+        NonZeroU32::new(10).expect("limit"),
+    )
+    .with_proactive_plan_refresh("free", now - Duration::from_secs(24 * 3600));
+
+    let make = |id: &str,
+                plan: Option<&str>,
+                observed_at: Option<SystemTime>,
+                next_refresh_at: Option<SystemTime>| {
+        ProviderAccount::new(
+            ProviderAccountId::new(id).expect("id"),
+            provider.clone(),
+            id.to_owned(),
+            Some(format!("user-{id}")),
+            "oauth".to_owned(),
+            CredentialRevision::new(1).expect("rev"),
+            Some(now + Duration::from_secs(8 * 24 * 3600)),
+        )
+        .with_profile(None, None, plan.map(str::to_owned))
+        .with_account_facts(
+            true,
+            CredentialState::Ready,
+            QuotaState::unknown(),
+            None,
+            None,
+        )
+        .with_credential_observed_at(observed_at)
+        .with_refresh_schedule(true, next_refresh_at)
+    };
+
+    let free_due = make(
+        "acct_free_due",
+        Some("FREE"),
+        Some(now - Duration::from_secs(25 * 3600)),
+        None,
+    );
+    let free_fresh = make(
+        "acct_free_fresh",
+        Some("free"),
+        Some(now - Duration::from_secs(12 * 3600)),
+        None,
+    );
+    let free_backed_off = make(
+        "acct_free_backoff",
+        Some("free"),
+        Some(now - Duration::from_secs(30 * 3600)),
+        Some(now + Duration::from_secs(300)),
+    );
+    let pro_old = make(
+        "acct_pro_old",
+        Some("pro"),
+        Some(now - Duration::from_secs(72 * 3600)),
+        None,
+    );
+
+    assert!(query.contains(&free_due));
+    assert!(!query.contains(&free_fresh));
+    assert!(!query.contains(&free_backed_off));
+    assert!(!query.contains(&pro_old));
+
+    let id = ProviderAccountId::new("acct_free_stagger").expect("id");
+    assert!(
+        !gateway_core::provider_ports::provider_proactive_refresh_due(
+            &id,
+            now - Duration::from_secs(23 * 3600 + 59 * 60),
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(2 * 3600),
+            now,
+        )
+    );
+    assert!(
+        gateway_core::provider_ports::provider_proactive_refresh_due(
+            &id,
+            now - Duration::from_secs(26 * 3600 + 1),
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(2 * 3600),
+            now,
+        )
+    );
+}

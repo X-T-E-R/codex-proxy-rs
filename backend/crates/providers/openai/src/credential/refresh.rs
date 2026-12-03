@@ -15,8 +15,8 @@ use gateway_core::account::{
 use gateway_core::provider_ports::{
     ProviderCredentialStatePort, ProviderLeaseAcquisition, ProviderLeasePort, ProviderLeaseRequest,
     ProviderRefreshCapacityRequest, ProviderRefreshLeaseRequest, ProviderRefreshPolicy,
-    ProviderRuntimePolicyPort, ProviderStoreError, provider_refresh_backoff_at,
-    provider_refresh_retry_at,
+    ProviderRuntimePolicyPort, ProviderStoreError, provider_proactive_refresh_due,
+    provider_refresh_backoff_at, provider_refresh_retry_at,
 };
 use gateway_core::routing::ProviderKind;
 use secrecy::{ExposeSecret, SecretString};
@@ -37,10 +37,32 @@ const REFRESH_BACKOFF_MAX_ATTEMPTS: u32 = 5;
 const REFRESH_RECOVERY_DELAY: Duration = Duration::from_secs(10 * 60);
 /// 过期 AT 仍允许 RT 恢复的最长窗口
 const REFRESH_RECOVERY_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
+/// OpenAI free 账号主动轮换周期，独立于全局过期提前量以免影响 pro 与短 TTL 平台
+const FREE_PROACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// OpenAI free 账号主动轮换错峰窗口上限，分散多账号同轮刷新
+const FREE_PROACTIVE_REFRESH_STAGGER: Duration = Duration::from_secs(2 * 60 * 60);
+const FREE_PLAN_TYPE: &str = "free";
 
 pub(crate) fn is_early_revoked(account: &ProviderAccount) -> bool {
     account.credential_state() == CredentialState::Ready
         && account.last_error_reason() == Some(AccountErrorReason::AccessTokenExpired)
+}
+
+fn is_free_proactive_refresh_due(account: &ProviderAccount, now: SystemTime) -> bool {
+    account.credential_state() == CredentialState::Ready
+        && account.last_error_reason().is_none()
+        && account
+            .plan_type()
+            .is_some_and(|plan| plan.eq_ignore_ascii_case(FREE_PLAN_TYPE))
+        && account.credential_observed_at().is_some_and(|observed_at| {
+            provider_proactive_refresh_due(
+                account.id(),
+                observed_at,
+                FREE_PROACTIVE_REFRESH_INTERVAL,
+                FREE_PROACTIVE_REFRESH_STAGGER,
+                now,
+            )
+        })
 }
 
 pub(crate) fn refresh_recovery_deadline(
@@ -466,8 +488,8 @@ impl CodexCredentialRefreshService {
         })?;
         let limit = NonZeroU32::new(MAX_REFRESH_BATCH)
             .ok_or(CredentialRepositoryError::InvalidCredentialData(None))?;
-        // 查询窗口按错峰上界（2×margin）放宽，先取回候选超集，
-        // 再在内存中按账号稳定偏移收窄；存储层谓词保持通用窗口语义。
+        // 查询窗口按错峰上界（2×margin）放宽，同时为 free 套餐附加 24h 主动轮换下界
+        // 先取回候选超集，再在内存中按账号稳定偏移收窄；存储层谓词保持通用窗口语义
         let query = ProviderRefreshQuery::new(
             provider,
             now.checked_add(policy.staggered_refresh_bound())
@@ -477,21 +499,27 @@ impl CodexCredentialRefreshService {
             now,
             excluded.iter().cloned().collect(),
             limit,
+        )
+        .with_proactive_plan_refresh(
+            FREE_PLAN_TYPE,
+            now.checked_sub(FREE_PROACTIVE_REFRESH_INTERVAL)
+                .unwrap_or(SystemTime::UNIX_EPOCH),
         );
         let candidates = self.repository.list_refresh_candidates(query).await?;
         let mut due = Vec::with_capacity(candidates.len());
         let mut failures = Vec::new();
         for loaded in candidates {
             // 按账号稳定错峰偏移收窄到本轮真正到期的账号，避免同批到期账号
-            // 同一轮齐刷；已过期账号 remaining 为负、偏移判定恒真，提前 401
-            // 进入恢复态的账号直接绕过错峰提前量立即进入本轮刷新。
+            // 同一轮齐刷；提前 401 恢复态与命中 free 24h-26h 主动轮换窗口的账号直接放行
+            let expiry_due = loaded
+                .account
+                .access_token_expires_at()
+                .is_some_and(|expires_at| {
+                    policy.is_refresh_due_staggered(loaded.account.id(), expires_at, now)
+                });
             if !is_early_revoked(&loaded.account)
-                && !loaded
-                    .account
-                    .access_token_expires_at()
-                    .is_some_and(|expires_at| {
-                        policy.is_refresh_due_staggered(loaded.account.id(), expires_at, now)
-                    })
+                && !expiry_due
+                && !is_free_proactive_refresh_due(&loaded.account, now)
             {
                 continue;
             }

@@ -1121,6 +1121,12 @@ pub struct LoadedCredential {
 /// Store 只负责按持久事实筛选和稳定排序，不拥有提前量或恢复窗口语义
 /// 调度启停不影响凭据续期；停用账号仍按 Provider 的凭据状态与时间边界刷新
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ProactivePlanRefresh {
+    plan_type: String,
+    observed_before: SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRefreshQuery {
     provider: ProviderKind,
     refresh_due_before: SystemTime,
@@ -1128,6 +1134,7 @@ pub struct ProviderRefreshQuery {
     observed_at: SystemTime,
     excluded_account_ids: Vec<ProviderAccountId>,
     limit: NonZeroU32,
+    proactive_plan_refresh: Option<ProactivePlanRefresh>,
 }
 
 impl ProviderRefreshQuery {
@@ -1147,7 +1154,22 @@ impl ProviderRefreshQuery {
             observed_at,
             excluded_account_ids,
             limit,
+            proactive_plan_refresh: None,
         }
+    }
+
+    /// 为指定套餐附加按上次凭据观测时间触发的主动轮换下界
+    #[must_use]
+    pub fn with_proactive_plan_refresh(
+        mut self,
+        plan_type: impl Into<String>,
+        observed_before: SystemTime,
+    ) -> Self {
+        self.proactive_plan_refresh = Some(ProactivePlanRefresh {
+            plan_type: plan_type.into(),
+            observed_before,
+        });
+        self
     }
 
     #[must_use]
@@ -1180,6 +1202,13 @@ impl ProviderRefreshQuery {
         self.limit
     }
 
+    #[must_use]
+    pub fn proactive_plan_refresh(&self) -> Option<(&str, SystemTime)> {
+        self.proactive_plan_refresh
+            .as_ref()
+            .map(|rule| (rule.plan_type.as_str(), rule.observed_before))
+    }
+
     /// 判断内存 Store 中的账号是否满足与 PostgreSQL 相同的候选谓词
     #[must_use]
     pub fn contains(&self, account: &ProviderAccount) -> bool {
@@ -1197,6 +1226,17 @@ impl ProviderRefreshQuery {
                 || account
                     .credential_observed_at()
                     .is_some_and(|observed_at| observed_at <= self.force_due_before));
+        let due_by_proactive_plan = self.proactive_plan_refresh.as_ref().is_some_and(|rule| {
+            account.credential_state() == CredentialState::Ready
+                && account.last_error_reason().is_none()
+                && account
+                    .plan_type()
+                    .is_some_and(|plan| plan.eq_ignore_ascii_case(&rule.plan_type))
+                && account
+                    .credential_observed_at()
+                    .is_some_and(|observed_at| observed_at <= rule.observed_before)
+                && retry_ready
+        });
         account.provider() == &self.provider
             && account.has_refresh_token()
             && matches!(
@@ -1204,7 +1244,7 @@ impl ProviderRefreshQuery {
                 CredentialState::Unknown | CredentialState::Ready
             )
             && !self.excluded_account_ids.contains(account.id())
-            && (due_by_expiry || due_by_early_revocation)
+            && (due_by_expiry || due_by_early_revocation || due_by_proactive_plan)
     }
 }
 

@@ -383,17 +383,32 @@ pub(crate) const REFRESH_CANDIDATES_SELECT: &str = "select coalesce(proxy_enable
              or (credential_observed_at is not null and credential_observed_at <= $3)
            )
          )
+         or (
+           $7::text is not null
+           and $8::timestamptz is not null
+           and credential_state = 'ready'
+           and last_error_reason is null
+           and lower(plan_type) = lower($7)
+           and credential_observed_at is not null
+           and credential_observed_at <= $8
+           and (next_refresh_at is null or next_refresh_at <= $4)
+         )
        )
        and not (id = any($5::text[]))
      order by
        case
          when credential_state = 'ready' and last_error_reason = 'access_token_expired' then 0
-         else 1
+         when access_token_expires_at is not null
+           and (access_token_expires_at <= $3 or access_token_expires_at <= $2) then 1
+         else 2
        end,
        case
          when credential_state = 'ready' and last_error_reason = 'access_token_expired'
            then coalesce(credential_observed_at, access_token_expires_at, created_at)
-         else coalesce(access_token_expires_at, credential_observed_at, created_at)
+         when access_token_expires_at is not null
+           and (access_token_expires_at <= $3 or access_token_expires_at <= $2)
+           then access_token_expires_at
+         else coalesce(credential_observed_at, access_token_expires_at, created_at)
        end,
        id
      limit $6";

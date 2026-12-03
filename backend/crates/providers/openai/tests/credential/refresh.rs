@@ -1387,3 +1387,133 @@ async fn early_revoked_refresh_without_new_access_token_persists_rotated_rt_and_
         Some("header.new-id.sig")
     );
 }
+
+async fn seed_refreshable_account_with_plan(
+    store: &Arc<MemoryAccountStore>,
+    account_id: &str,
+    plan_type: &str,
+    access_token_expires_at: SystemTime,
+    observed_at: SystemTime,
+) {
+    let mut verified_account = profile(&format!("chatgpt-{account_id}"));
+    verified_account.plan_type = Some(plan_type.to_owned());
+    verified_account.access_token_expires_at = Some(DateTime::<Utc>::from(access_token_expires_at));
+    store
+        .seed_oauth_credential(ImportCodexOAuthCredential {
+            account_id: account_id.to_owned(),
+            name: account_id.to_owned(),
+            secret: secret(&format!("access-{account_id}")),
+            verified_account,
+            next_refresh_at: None,
+            enabled: true,
+        })
+        .await;
+    let seeded = store.account(account_id).expect("seeded");
+    store
+        .apply_state_change(AccountStateChange {
+            account_id: seeded.id().clone(),
+            expected_revision: seeded.revision(),
+            credential_state: CredentialState::Ready,
+            observed_at,
+            error_reason: None,
+            message: None,
+        })
+        .await
+        .expect("set observed_at");
+}
+
+#[tokio::test]
+async fn free_plan_account_refreshes_proactively_after_24h_plus_stagger_and_leaves_pro_untouched() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let now = SystemTime::now();
+    let far_exp = now + Duration::from_secs(8 * 24 * 60 * 60);
+
+    seed_refreshable_account_with_plan(
+        &store,
+        "acct_free_due",
+        "free",
+        far_exp,
+        now - Duration::from_secs(27 * 60 * 60),
+    )
+    .await;
+    seed_refreshable_account_with_plan(
+        &store,
+        "acct_free_recent",
+        "free",
+        far_exp,
+        now - Duration::from_secs(12 * 60 * 60),
+    )
+    .await;
+    seed_refreshable_account_with_plan(
+        &store,
+        "acct_pro_old",
+        "pro",
+        far_exp,
+        now - Duration::from_secs(72 * 60 * 60),
+    )
+    .await;
+
+    let refresher = SingleUseRefresher::new();
+    let service = refresh_service(
+        &store,
+        Arc::clone(&refresher),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+    );
+
+    let first = service.refresh_due().await.expect("first cycle");
+    assert!(matches!(
+        first.as_slice(),
+        [CodexCredentialRefreshOutcome::Refreshed { account_id, .. }] if account_id == "acct_free_due"
+    ));
+    assert_eq!(refresher.calls(), 1);
+
+    // 成功轮换推进了 credential_observed_at，下一轮不得紧循环重复刷新
+    let second = service.refresh_due().await.expect("second cycle");
+    assert!(second.is_empty());
+    assert_eq!(refresher.calls(), 1);
+}
+
+#[tokio::test]
+async fn free_plan_proactive_refresh_401_keeps_unexpired_access_token_normal_with_backoff() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let now = SystemTime::now();
+    let account_id = "acct_free_proactive_401";
+    seed_refreshable_account_with_plan(
+        &store,
+        account_id,
+        "free",
+        now + Duration::from_secs(8 * 24 * 60 * 60),
+        now - Duration::from_secs(27 * 60 * 60),
+    )
+    .await;
+
+    let service = CodexCredentialRefreshService::new(
+        store.repository(),
+        Arc::new(FailingRefresher {
+            failure: RefreshFailure::Transport {
+                redacted: false,
+                source: None,
+                message: Some("refresh_token_invalidated".to_owned()),
+                upstream: None,
+            },
+        }),
+        Arc::new(RefreshLeases),
+        Arc::new(RefreshCredentialState),
+        MutableRuntimePolicy::new(Duration::from_secs(5 * 60)),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+
+    let outcomes = service.refresh_due().await.expect("refresh cycle");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [CodexCredentialRefreshOutcome::Transient { account_id: id }] if id == account_id
+    ));
+    let account = store.account(account_id).expect("account");
+    assert_eq!(account.credential_state(), CredentialState::Ready);
+    assert_eq!(account.last_error_reason(), None);
+    assert_eq!(
+        account.status_projection(SystemTime::now(), None).status,
+        AccountStatus::Normal
+    );
+    assert!(account.next_refresh_at().is_some());
+}

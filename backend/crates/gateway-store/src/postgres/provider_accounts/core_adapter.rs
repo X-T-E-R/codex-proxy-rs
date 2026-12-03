@@ -97,6 +97,7 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .iter()
             .map(|account_id| account_id.as_str())
             .collect::<Vec<_>>();
+        let proactive_plan = query.proactive_plan_refresh();
         let rows = sqlx::query(REFRESH_CANDIDATES_SELECT)
             .bind(query.provider().as_str())
             .bind(DateTime::<Utc>::from(query.refresh_due_before()))
@@ -104,6 +105,8 @@ impl ProviderAccountStore for PgProviderAccountRepository {
             .bind(DateTime::<Utc>::from(query.observed_at()))
             .bind(excluded_account_ids)
             .bind(i64::from(query.limit().get()))
+            .bind(proactive_plan.map(|(plan, _)| plan))
+            .bind(proactive_plan.map(|(_, before)| DateTime::<Utc>::from(before)))
             .fetch_all(&self.pool)
             .await
             .map_err(|source| CoreStoreError::caused_by(CoreStoreErrorKind::Unavailable, source))?;

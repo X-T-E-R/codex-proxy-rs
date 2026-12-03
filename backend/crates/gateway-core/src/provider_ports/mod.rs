@@ -33,7 +33,10 @@ pub use cooldown::{
     ProviderScopedCooldown,
 };
 mod refresh;
-pub use refresh::{ProviderRefreshPolicy, provider_refresh_backoff_at, provider_refresh_retry_at};
+pub use refresh::{
+    ProviderRefreshPolicy, provider_proactive_refresh_due, provider_refresh_backoff_at,
+    provider_refresh_retry_at,
+};
 mod runtime_policy;
 pub use runtime_policy::{
     ProviderFreezePolicy, ProviderRuntimePolicyPort, ProviderWarmupPolicy,

@@ -97,6 +97,36 @@ impl ProviderRefreshPolicy {
     }
 }
 
+/// 按上次凭据观测时刻判断是否达到含稳定错峰的主动轮换周期
+///
+/// 错峰区间为 `[interval, interval + stagger]`，由账号 ID 派生稳定整秒偏移
+/// 仅在凭据已存活超过有效周期时触发，不依赖上游 JWT 过期时长，避免短 TTL 死循环
+#[must_use]
+pub fn provider_proactive_refresh_due(
+    account_id: &ProviderAccountId,
+    credential_observed_at: SystemTime,
+    interval: Duration,
+    stagger: Duration,
+    observed_at: SystemTime,
+) -> bool {
+    let bound = u32::try_from(stagger.as_secs()).unwrap_or(u32::MAX);
+    let offset = if bound == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(u64::from(stable_factor(
+            account_id.as_str(),
+            "proactive-refresh-stagger",
+            0,
+            bound,
+        )))
+    };
+    let effective_interval = interval.saturating_add(offset);
+    match observed_at.duration_since(credential_observed_at) {
+        Ok(elapsed) => elapsed >= effective_interval,
+        Err(_) => false,
+    }
+}
+
 /// 指数退避基准延迟；attempt=1 即为该值
 const REFRESH_BACKOFF_BASE_DELAY: Duration = Duration::from_secs(5);
 /// 每多一次连续失败，基准延迟乘以该因子
